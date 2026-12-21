@@ -1,0 +1,18 @@
+{
+  "total_bytes": 1083,
+  "events_dispatched": 8,
+  "done_seen": true,
+  "parse_errors": 1,
+  "timings_present": true,
+  "prompt_n": 128,
+  "predicted_n": 42,
+  "prefill_tps": 1450.5,
+  "decode_tps": 51.25,
+  "draft_n": 30,
+  "draft_n_accepted": 21,
+  "draft_acceptance_rate": 0.7,
+  "expected_reasoning_text": "思考中…日本語テスト",
+  "expected_content_text": "こんにちは🦊🚀世界",
+  "expected_tool_name": "read_file",
+  "expected_tool_arguments": "{\"path\":\"日本語.txt\"}"
+}

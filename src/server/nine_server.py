@@ -2,30 +2,32 @@
 """
 NINE-Core Local Inference & Management Server (127.0.0.1:9191)
 
-Architecture:
-  - Hot-path LLM inference runs 100% natively in C++/CUDA (zero Python in token decode loop)
-    via NINE-Core's dedicated native engine process bound to loopback ephemeral port.
-  - Exposes OpenAI-compatible endpoints on 127.0.0.1:9191:
-      GET  /health
-      GET  /v1/models
-      POST /v1/chat/completions   (streaming SSE, tool calling, JSON schema, reasoning, vision)
-      POST /v1/completions
-      POST /v1/embeddings
-      POST /v1/responses
-  - Exposes NINE-Core Management & Telemetry API:
-      GET  /nine/hardware         (measured hardware_profile.json + live CPU/GPU sensors)
-      GET  /nine/status           (engine state, active model, placement, profile, DFlash stats)
-      GET  /nine/metrics          (TPS, TTFT, acceptance rate, power, J/tok rolling stats)
-      GET  /nine/profiles         (available execution profiles + active profile)
-      GET  /nine/memory           (per-GPU VRAM, WDDM headroom, KV budget, RAM usage)
-      GET  /nine/benchmarks       (saved benchmark summaries)
-      POST /nine/load             (switch model / profile / DFlash / KV settings)
-      POST /nine/unload           (release VRAM cleanly)
-      POST /nine/autotune         (trigger coarse-to-fine hardware auto-tuner)
-  - Exposes local Japanese Web Dashboard at GET / and GET /ui (Phase 9).
-  - Applies exact Core Ultra 9 285K P-Core process affinity mask automatically.
-  - Dynamic DFlash-2 acceptance-rate watchdog: monitors rolling acceptance rate and
-    automatically logs/adjusts draft policy if speculative decoding becomes counterproductive.
+Architecture & Reliability Guarantees:
+  - Hot-path LLM inference runs natively in C++/CUDA via llama-server on a loopback port.
+  - Shared configuration resolution (`src/core/engine_config.py`):
+      * Pure resolution -> strict pre-validation (4xx on unknown profile, invalid types,
+        or missing explicit model/draft/mmproj) BEFORE touching any running engine.
+      * Profile-only POST `/nine/load` preserves the currently active model; `DEFAULT_MODEL`
+        is only used on initial cold start when unloaded.
+      * Identical effective config -> no-op (0 unloads, 0 restarts).
+  - Unified management job reservation across `load`, `load_async`, `unload`, `autotune`:
+      * At most 1 management job runs at a time (concurrent attempts receive HTTP 409).
+      * Monotonic job generation counter prevents stale background completions from
+        overwriting newer engine state.
+      * In-flight inference counter + drain barrier prevents stopping the engine mid-request
+        and blocks new inference requests from racing into a transitioning engine.
+      * Fast `_state_lock` is never held across long process/network I/O so `/nine/status`,
+        `/nine/metrics`, `/health`, and `/nine/telemetry` never stall during 240s loads.
+      * Automatic rollback to previous config on load failure (never double-loads VRAM),
+        with explicit `rollback` status, `kv_cache_invalidated`, and recovery guidance.
+      * `/nine/autotune` restores prior running/unloaded state on completion, error, or
+        timeout, terminates child subprocesses cleanly, and keeps `apply_winner=False` default.
+  - Unbuffered SSE proxy (`src/server/sse_proxy.py`):
+      * Forwards exact raw upstream bytes immediately without 4 KiB read buffering.
+      * Separated byte-level incremental SSE parser tracks server-proxy milestones
+        (`server_first_byte_ms`, `server_first_sse_event_ms`, `server_first_reasoning_ms`,
+        `server_first_content_ms`, `server_first_tool_delta_ms`, `server_first_visible_ms`,
+        `server_completed_ms`) and preserves missing `timings` as `None` (never `0`).
 """
 
 from __future__ import annotations
@@ -47,146 +49,50 @@ import urllib.parse
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
-PROFILES_DIR = ROOT_DIR / "profiles"
+SRC_DIR = ROOT_DIR / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from core.engine_config import (  # noqa: E402
+    DEFAULT_DFLASH,
+    DEFAULT_MMPROJ,
+    DEFAULT_MODEL,
+    OPERATING_PROFILES,
+    PROFILES_DIR,
+    ConfigValidationError,
+    build_engine_launch_spec,
+    effective_config_fingerprint,
+    resolve_engine_config,
+)
+from sse_proxy import (  # noqa: E402
+    IncrementalSSEMetricsParser,
+    iter_unbuffered_http_chunks,
+)
+
 BENCH_RESULTS_DIR = ROOT_DIR / "benchmarks" / "results"
 LOGS_DIR = ROOT_DIR / "logs"
 LOCAL_MODELS_DIR = Path(r"D:\AI\LLM")
 
-DEFAULT_MODEL = r"D:\AI\LLM\lmstudio-community\Muse-Glimmer-1.5-30B-GGUF\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
-DEFAULT_MMPROJ = r"D:\AI\LLM\lmstudio-community\Muse-Glimmer-1.5-30B-GGUF\mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"
-DEFAULT_DFLASH = str(ROOT_DIR / "models" / "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
 
-OPERATING_PROFILES: dict[str, dict[str, Any]] = {
-    "FAST_DECODE": {
-        "description": "最大Decode速度優先（非対称Tensor Split 65:35 + DFlash-2 n=8 + MIRROR_LM_HEAD + Hybrid KV + P-Core固定）",
-        "split_mode": "tensor",
-        "tensor_split": "65,35",
-        "ctx": 16384,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 2048,
-        "ubatch": 512,
-        "use_dflash": True,
-        "draft_n_max": 8,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "FAST_PREFILL": {
-        "description": "長プロンプトPrefill / TTFT短縮優先（Layer Split 75:25 + 大バッチ + DFlash-2 n=8）",
-        "split_mode": "layer",
-        "tensor_split": "75,25",
-        "ctx": 32768,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 4096,
-        "ubatch": 1024,
-        "use_dflash": True,
-        "draft_n_max": 8,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "BALANCED": {
-        "description": "速度・品質・省電力の最適バランス構成（Tensor Split 65:35 + DFlash-2 n=8 + Hybrid KV, 平均68.6 tok/s）",
-        "split_mode": "tensor",
-        "tensor_split": "65,35",
-        "ctx": 32768,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 2048,
-        "ubatch": 512,
-        "use_dflash": True,
-        "draft_n_max": 8,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "LONG_CONTEXT": {
-        "description": "長文コンテキスト優先（Hybrid KV: Global Q4_1 / Local SWA F16, 128K〜1M 対応）",
-        "split_mode": "tensor",
-        "tensor_split": "65,35",
-        "ctx": 131072,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 2048,
-        "ubatch": 512,
-        "use_dflash": True,
-        "draft_n_max": 8,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "LOW_POWER": {
-        "description": "消費電力効率最優先（Layer 75:25 + DFlash-2 n=15, 実測 3.47 J/tok）",
-        "split_mode": "layer",
-        "tensor_split": "75,25",
-        "ctx": 16384,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 1024,
-        "ubatch": 256,
-        "use_dflash": True,
-        "draft_n_max": 15,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "LOW_VRAM": {
-        "description": "VRAM消費最小化・Draft OFF特化（Tensor 65:35 + 独自Q4_G256カーネル + 全層Q4_1 KV）",
-        "split_mode": "tensor",
-        "tensor_split": "65,35",
-        "ctx": 8192,
-        "kv_global": "q4_1",
-        "kv_swa": "q4_1",
-        "batch": 1024,
-        "ubatch": 256,
-        "use_dflash": False,
-        "draft_n_max": 0,
-        "use_vision": False,
-        "use_g256": True,
-    },
-    "AGENTIC": {
-        "description": "ツール呼び出し・マルチステップAgent向け（Tensor 65:35 + 32K Hybrid KV + DFlash-2 n=8）",
-        "split_mode": "tensor",
-        "tensor_split": "65,35",
-        "ctx": 32768,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 2048,
-        "ubatch": 512,
-        "use_dflash": True,
-        "draft_n_max": 8,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "CODING": {
-        "description": "コード生成特化（Tensor 65:35 + DFlash-2 n=15 + 32K Hybrid KV, Python 最大110.8 tok/s）",
-        "split_mode": "tensor",
-        "tensor_split": "65,35",
-        "ctx": 32768,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 2048,
-        "ubatch": 512,
-        "use_dflash": True,
-        "draft_n_max": 15,
-        "use_vision": False,
-        "use_g256": False,
-    },
-    "VISION": {
-        "description": "マルチモーダル（画像解析 mmproj on Helper GPU1 + Layer 75:25 + Hybrid KV）",
-        "split_mode": "layer",
-        "tensor_split": "75,25",
-        "ctx": 16384,
-        "kv_global": "q4_1",
-        "kv_swa": "f16",
-        "batch": 2048,
-        "ubatch": 512,
-        "use_dflash": False,
-        "draft_n_max": 0,
-        "use_vision": True,
-        "use_g256": False,
-    },
-}
+class ManagementConflictError(RuntimeError):
+    """Raised when a concurrent management operation or busy inference drain conflicts (HTTP 409)."""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = details or {}
+
+
+class EngineLoadError(RuntimeError):
+    """Raised when engine load fails (includes rollback & recovery metadata)."""
+
+    def __init__(self, message: str, *, rollback: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.rollback = rollback or {}
 
 
 def query_pcie_throughput() -> dict[int, tuple[float, float]]:
@@ -233,11 +139,13 @@ def query_live_gpus(include_pcie: bool = False) -> list[dict[str, Any]]:
         p = [x.strip() for x in line.split(",")]
         if len(p) < 14:
             continue
+
         def _f(x: str) -> float:
             try:
                 return float(x)
             except ValueError:
                 return 0.0
+
         idx = int(_f(p[0]))
         rx_mbs, tx_mbs = pcie_map.get(idx, (0.0, 0.0))
         gpus.append({
@@ -279,11 +187,40 @@ def read_system_cpu_times() -> tuple[int, int, int]:
         return 0, 0, 0
 
 
+def query_host_memory() -> dict[str, Any]:
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    st = MEMORYSTATUSEX()
+    st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    try:
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+        return {
+            "ram_total_gib": round(st.ullTotalPhys / (1024**3), 2),
+            "ram_free_gib": round(st.ullAvailPhys / (1024**3), 2),
+            "ram_used_gib": round((st.ullTotalPhys - st.ullAvailPhys) / (1024**3), 2),
+            "ram_load_pct": int(st.dwMemoryLoad),
+        }
+    except Exception:
+        return {"ram_total_gib": 0.0, "ram_free_gib": 0.0, "ram_used_gib": 0.0, "ram_load_pct": 0}
+
+
 class SystemTelemetryMonitor:
     """Background 2s telemetry sampler keeping a 90-sample ring buffer (zero HTTP blocking)."""
 
-    def __init__(self, interval_s: float = 2.0, maxlen: int = 90) -> None:
+    def __init__(self, interval_s: float = 2.0, maxlen: int = 90, enable_gpu_poll: bool = True) -> None:
         self.interval_s = interval_s
+        self.enable_gpu_poll = enable_gpu_poll
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -292,7 +229,7 @@ class SystemTelemetryMonitor:
             "ts": datetime.datetime.now().strftime("%H:%M:%S"),
             "cpu_util_pct": 0.0,
             "host_memory": query_host_memory(),
-            "gpus": query_live_gpus(include_pcie=False),
+            "gpus": query_live_gpus(include_pcie=False) if enable_gpu_poll else [],
         }
         self._prev_cpu = read_system_cpu_times()
 
@@ -315,7 +252,7 @@ class SystemTelemetryMonitor:
         total = d_kern + d_user
         cpu_pct = round(max(0.0, min(100.0, (1.0 - (d_idle / total)) * 100.0)), 1) if total > 0 else 0.0
 
-        gpus = query_live_gpus(include_pcie=True)
+        gpus = query_live_gpus(include_pcie=True) if self.enable_gpu_poll else []
         host_mem = query_host_memory()
         ts = datetime.datetime.now().strftime("%H:%M:%S")
         snap = {
@@ -382,7 +319,6 @@ def scan_local_gguf_models(base_dir: Path = LOCAL_MODELS_DIR) -> list[dict[str, 
         low = p.name.lower()
         if "mmproj" in low or "dflash" in low:
             continue
-        # Skip secondary shards (keep 00001-of-XXXXX only)
         if re.search(r"-0000[2-9]-of-\d+\.gguf$", low):
             continue
         try:
@@ -415,30 +351,6 @@ def scan_local_gguf_models(base_dir: Path = LOCAL_MODELS_DIR) -> list[dict[str, 
     return models
 
 
-def query_host_memory() -> dict[str, Any]:
-    class MEMORYSTATUSEX(ctypes.Structure):
-        _fields_ = [
-            ("dwLength", ctypes.c_ulong),
-            ("dwMemoryLoad", ctypes.c_ulong),
-            ("ullTotalPhys", ctypes.c_ulonglong),
-            ("ullAvailPhys", ctypes.c_ulonglong),
-            ("ullTotalPageFile", ctypes.c_ulonglong),
-            ("ullAvailPageFile", ctypes.c_ulonglong),
-            ("ullTotalVirtual", ctypes.c_ulonglong),
-            ("ullAvailVirtual", ctypes.c_ulonglong),
-            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-        ]
-    st = MEMORYSTATUSEX()
-    st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
-    return {
-        "ram_total_gib": round(st.ullTotalPhys / (1024**3), 2),
-        "ram_free_gib": round(st.ullAvailPhys / (1024**3), 2),
-        "ram_used_gib": round((st.ullTotalPhys - st.ullAvailPhys) / (1024**3), 2),
-        "ram_load_pct": int(st.dwMemoryLoad),
-    }
-
-
 def apply_p_core_affinity(pid: int, mask_hex: str) -> bool:
     try:
         mask = int(mask_hex, 16)
@@ -455,20 +367,120 @@ def apply_p_core_affinity(pid: int, mask_hex: str) -> bool:
         return False
 
 
+def _terminate_proc(proc: subprocess.Popen | None, wait_s: float = 10.0, *, kill_tree: bool = False) -> bool:
+    if proc is None:
+        return False
+    if proc.poll() is not None:
+        return False
+    if kill_tree and os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=max(5.0, wait_s),
+            )
+            proc.wait(timeout=5.0)
+            return True
+        except Exception:
+            pass
+    proc.terminate()
+    try:
+        proc.wait(timeout=wait_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5.0)
+    return True
+
+
+def _opt_bool_field(req: dict[str, Any], field: str, default: bool) -> bool:
+    if field not in req or req[field] is None:
+        return default
+    v = req[field]
+    if not isinstance(v, bool):
+        raise ConfigValidationError(f"Field '{field}' must be a boolean, got {type(v).__name__}", field=field)
+    return v
+
+
+def _opt_float_field(req: dict[str, Any], field: str, default: float, *, min_val: float = 0.0) -> float:
+    if field not in req or req[field] is None:
+        return default
+    v = req[field]
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ConfigValidationError(f"Field '{field}' must be a number, got {type(v).__name__}", field=field)
+    fv = float(v)
+    if fv < min_val:
+        raise ConfigValidationError(f"Field '{field}' must be >= {min_val}, got {fv}", field=field)
+    return fv
+
+
 class NineCoreEngineManager:
-    def __init__(self, backend_port: int = 9192, prefer_patched: bool = True, api_port: int = 9191) -> None:
+    def __init__(
+        self,
+        backend_port: int = 9192,
+        prefer_patched: bool = True,
+        api_port: int = 9191,
+        *,
+        logs_dir: Path | None = None,
+        autotune_db_path: Path | None = None,
+        default_model: str = DEFAULT_MODEL,
+        default_dflash: str = DEFAULT_DFLASH,
+        default_mmproj: str = DEFAULT_MMPROJ,
+        enable_gpu_poll: bool = True,
+        unload_settle_s: float = 1.0,
+        load_timeout_s: float = 240.0,
+        default_drain_timeout_s: float = 15.0,
+        engine_exe_override: tuple[Path, bool] | None = None,
+        popen_factory: Callable[..., subprocess.Popen] | None = None,
+        health_probe: Callable[[int, float], bool] | None = None,
+        autotune_cmd_builder: Callable[[dict[str, Any]], list[str]] | None = None,
+    ) -> None:
         self.backend_port = backend_port
         self.api_port = api_port
         self.prefer_patched = prefer_patched
-        self._lock = threading.RLock()
+        self.logs_dir = logs_dir or LOGS_DIR
+        self.autotune_db_path = autotune_db_path or (PROFILES_DIR / "autotune_history.db")
+        self.default_model = default_model
+        self.default_dflash = default_dflash
+        self.default_mmproj = default_mmproj
+        self.enable_gpu_poll = enable_gpu_poll
+        self.unload_settle_s = unload_settle_s
+        self.load_timeout_s = load_timeout_s
+        self.default_drain_timeout_s = default_drain_timeout_s
+        self._engine_exe_override = engine_exe_override
+        self._popen_factory = popen_factory or subprocess.Popen
+        self._health_probe = health_probe
+        self._autotune_cmd_builder = autotune_cmd_builder
+
+        # Fast state lock (NEVER held across long process startup, drain waits, or HTTP I/O!)
+        self._state_lock = threading.RLock()
+        self._inflight_cv = threading.Condition(self._state_lock)
+
         self.proc: subprocess.Popen | None = None
         self.log_fh: Any = None
         self.state = "unloaded"
         self.last_error: str | None = None
         self.loading_target: dict[str, Any] = {}
         self.active_config: dict[str, Any] = {}
+        self._active_resolved: dict[str, Any] = {}
+        self._active_fingerprint: str | None = None
         self.loaded_at: str | None = None
         self.load_duration_s: float = 0.0
+        self.last_switch_cost_s: float = 0.0
+        self.last_adjustments: list[dict[str, Any]] = []
+        self.last_rollback: dict[str, Any] = {}
+        self.kv_cache_invalidated: bool = False
+        self.auto_switch_enabled: bool = False
+
+        # Unified management job coordination (load / load_async / unload / autotune)
+        self._active_job: dict[str, Any] | None = None
+        self._job_gen: int = 0
+        self._inflight_requests: int = 0
+        self._draining: bool = False
+        self._autotune_proc: subprocess.Popen | None = None
+        self.stop_count: int = 0
+        self.start_count: int = 0
+
         self.recent_requests: list[dict[str, Any]] = []
         self.total_tokens_generated: int = 0
         self.autotune_running = False
@@ -477,72 +489,81 @@ class NineCoreEngineManager:
         self.quality_last_result: dict[str, Any] = {}
         self._models_cache: list[dict[str, Any]] = []
         self._models_cache_ts: float = 0.0
-        self.telemetry = SystemTelemetryMonitor(interval_s=2.0, maxlen=90)
+        self.telemetry = SystemTelemetryMonitor(interval_s=2.0, maxlen=90, enable_gpu_poll=enable_gpu_poll)
 
-    def get_local_models(self, force: bool = False) -> list[dict[str, Any]]:
-        now = time.time()
-        if force or not self._models_cache or (now - self._models_cache_ts) > 60.0:
-            self._models_cache = scan_local_gguf_models()
-            self._models_cache_ts = now
-        return self._models_cache
+    # ---------- In-Flight Inference & Unified Management Reservation ----------
 
-    def load_async(self, req: dict[str, Any]) -> dict[str, Any]:
-        def _bg() -> None:
-            try:
-                self.load(req)
-            except Exception as exc:
-                with self._lock:
-                    self.state = "error"
-                    self.last_error = str(exc)
-        with self._lock:
-            self.last_error = None
-            self.loading_target = {
-                "profile": str(req.get("profile", "BALANCED")).upper(),
-                "model": Path(str(req.get("model", DEFAULT_MODEL))).stem,
-            }
-            self.state = "loading"
-        threading.Thread(target=_bg, name="nine-loader", daemon=True).start()
-        return {"status": "loading", "target": self.loading_target}
+    def try_begin_inference(self) -> tuple[bool, int, str]:
+        """Atomically checks readiness & reserves an in-flight inference slot."""
+        with self._state_lock:
+            if self._active_job is not None or self._draining:
+                job_kind = self._active_job["kind"] if self._active_job else "draining"
+                return False, 503, f"NINE-Core engine is busy with management operation ({job_kind}); retry shortly"
+            if self.state != "ready" or self.proc is None or self.proc.poll() is not None:
+                if self.state == "ready":
+                    self.state = "crashed"
+                return False, 503, f"NINE-Core engine is {self.state}; POST /nine/load first"
+            self._inflight_requests += 1
+            return True, 200, ""
 
-    def get_autotune_history(self, limit: int = 40) -> dict[str, Any]:
-        db_path = PROFILES_DIR / "autotune_history.db"
-        rows: list[dict[str, Any]] = []
-        if db_path.exists():
-            try:
-                conn = sqlite3.connect(str(db_path))
-                conn.row_factory = sqlite3.Row
-                cur = conn.execute(
-                    """
-                    SELECT id, timestamp, model_name, profile, candidate_name, split_mode, tensor_split,
-                           kv_global, kv_swa, draft_n_max, prefill_tps, decode_tps, ttft_ms,
-                           energy_j_per_tok, gpu0_peak_vram_mib, gpu1_peak_vram_mib, score
-                    FROM autotune_runs
-                    ORDER BY id DESC LIMIT ?
-                    """,
-                    (limit,),
+    def end_inference(self) -> None:
+        with self._inflight_cv:
+            if self._inflight_requests > 0:
+                self._inflight_requests -= 1
+            if self._inflight_requests == 0:
+                self._inflight_cv.notify_all()
+
+    def _reserve_mgmt_job(self, kind: str, target: dict[str, Any] | None = None) -> int:
+        with self._state_lock:
+            if self._active_job is not None:
+                raise ManagementConflictError(
+                    f"Another management job is already running: {self._active_job['kind']} (gen={self._active_job['gen']})",
+                    details={"active_job": dict(self._active_job), "inflight_requests": self._inflight_requests},
                 )
-                rows = [dict(r) for r in cur.fetchall()]
-                conn.close()
-            except Exception:
-                pass
-        return {
-            "running": self.autotune_running,
-            "last_result": self.autotune_last_result,
-            "runs": rows,
-        }
+            self._job_gen += 1
+            gen = self._job_gen
+            self._active_job = {
+                "kind": kind,
+                "gen": gen,
+                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "target": dict(target or {}),
+            }
+            self._draining = True
+            if kind == "autotune":
+                self.autotune_running = True
+            return gen
 
-    def read_logs(self, source: str = "engine", lines: int = 120) -> dict[str, Any]:
-        lines = max(10, min(500, lines))
-        path = LOGS_DIR / ("nine_server_stderr.log" if source == "server" else "nine_engine.log")
-        if not path.exists():
-            return {"source": source, "path": str(path), "lines": []}
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            return {"source": source, "path": str(path), "total_lines": len(content), "lines": content[-lines:]}
-        except Exception as exc:
-            return {"source": source, "path": str(path), "error": str(exc), "lines": []}
+    def _release_mgmt_job(self, gen: int) -> None:
+        with self._inflight_cv:
+            if self._active_job is not None and self._active_job["gen"] == gen:
+                if self._active_job["kind"] == "autotune":
+                    self.autotune_running = False
+                self._active_job = None
+            self._draining = False
+            self._inflight_cv.notify_all()
+
+    def _wait_for_inflight_drain(self, timeout_s: float, *, fail_if_busy: bool = False) -> None:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._inflight_cv:
+            if fail_if_busy and self._inflight_requests > 0:
+                raise ManagementConflictError(
+                    f"Engine has {self._inflight_requests} in-flight inference request(s); retry later or allow drain",
+                    details={"inflight_requests": self._inflight_requests},
+                )
+            while self._inflight_requests > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise ManagementConflictError(
+                        f"Timed out waiting for {self._inflight_requests} in-flight inference request(s) to finish",
+                        details={"inflight_requests": self._inflight_requests, "drain_timeout_s": timeout_s},
+                    )
+                self._inflight_cv.wait(timeout=min(0.1, rem))
+
+    # ---------- Pure Resolution + Pre-Validation ----------
 
     def resolve_engine_exe(self) -> tuple[Path, bool]:
+        if self._engine_exe_override is not None:
+            return self._engine_exe_override
         patched = ROOT_DIR / "build-patched" / "bin" / "llama-server.exe"
         upstream = ROOT_DIR / "build-upstream" / "bin" / "llama-server.exe"
         if self.prefer_patched and patched.exists():
@@ -559,19 +580,10 @@ class NineCoreEngineManager:
 
     def _compute_placement_args(
         self,
-        model_path: str,
-        profile_name: str,
-        ctx: int,
-        kv_global: str,
-        kv_swa: str,
-        has_draft: bool,
-        has_vision: bool,
-        split_mode: str,
-        tensor_split: str,
-        tensor_overrides: list[str],
+        resolved: dict[str, Any],
     ) -> tuple[list[str], dict[str, Any]]:
         """Uses nine-plan / measured VRAM headroom to pick WDDM-safe asymmetric placement."""
-        live = query_live_gpus()
+        live = self.telemetry.get_latest().get("gpus", []) if self.enable_gpu_poll else []
         gpu0_free = live[0]["vram_free_mib"] if len(live) > 0 else 14100.0
         gpu1_free = live[1]["vram_free_mib"] if len(live) > 1 else 12000.0
 
@@ -579,35 +591,24 @@ class NineCoreEngineManager:
             "gpu0_free_mib_at_load": gpu0_free,
             "gpu1_free_mib_at_load": gpu1_free,
         }
+        split_mode = resolved["split_mode"]
+        tensor_split = resolved["tensor_split"]
+        tensor_overrides = resolved["tensor_overrides"]
+        main_gpu = int(resolved.get("main_gpu", 0))
 
         if tensor_overrides or tensor_split != "auto":
-            args: list[str] = ["-sm", split_mode, "--fit", "off"]
+            args: list[str] = ["-sm", split_mode, "-mg", str(main_gpu), "--fit", "off"]
             if split_mode != "none" and tensor_split and tensor_split != "auto":
                 args += ["-ts", tensor_split]
             if tensor_overrides:
                 args += ["-ot", ",".join(tensor_overrides)]
             plan_meta["strategy"] = "explicit"
+            plan_meta["split_mode"] = split_mode
             plan_meta["tensor_split"] = tensor_split
             plan_meta["tensor_overrides"] = tensor_overrides
             return args, plan_meta
 
-        # Check saved autotune winner first
-        at_file = PROFILES_DIR / f"autotune_{Path(model_path).stem}_{profile_name}.json"
-        if at_file.exists():
-            try:
-                at = json.loads(at_file.read_text(encoding="utf-8"))
-                best = at.get("best", {})
-                if best and best.get("tensor_split"):
-                    args = ["-sm", best.get("split_mode", "layer"), "--fit", "off", "-ts", best["tensor_split"]]
-                    if best.get("tensor_overrides"):
-                        args += ["-ot", ",".join(best["tensor_overrides"])]
-                    plan_meta["strategy"] = "autotuned"
-                    plan_meta.update(best)
-                    return args, plan_meta
-            except Exception:
-                pass
-
-        # Otherwise run nine-plan if available, else compute WDDM-safe asymmetric default
+        # Check saved autotune winner ONLY if explicitly opted into (auto-apply is OFF by default)
         plan_exe = ROOT_DIR / "build" / "bin" / "nine-plan.exe"
         hw_json = PROFILES_DIR / "hardware_profile.json"
         mod_json = PROFILES_DIR / "muse-glimmer-1.5-30b.model.json"
@@ -618,10 +619,10 @@ class NineCoreEngineManager:
                     str(plan_exe),
                     "--hw", str(hw_json),
                     "--model", str(mod_json),
-                    "--profile", profile_name,
-                    "--ctx", str(ctx),
-                    "--draft-mib", "1850" if has_draft else "0",
-                    "--vision-mib", "1750" if has_vision else "0",
+                    "--profile", resolved["profile"],
+                    "--ctx", str(resolved["ctx"]),
+                    "--draft-mib", "1850" if resolved["use_dflash"] else "0",
+                    "--vision-mib", "1750" if resolved["use_vision"] else "0",
                     "--output", str(plan_out),
                 ]
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
@@ -642,270 +643,786 @@ class NineCoreEngineManager:
             except Exception:
                 pass
 
-        # Fallback safe asymmetric split
         plan_meta["strategy"] = "fallback_75_25"
-        return ["-sm", "layer", "-mg", "0", "-ts", "75,25"], plan_meta
+        plan_meta["split_mode"] = "layer"
+        plan_meta["tensor_split"] = "75,25"
+        return ["-sm", "layer", "-mg", "0", "--fit", "off", "-ts", "75,25"], plan_meta
 
-    def unload(self) -> dict[str, Any]:
-        with self._lock:
-            had_proc = self.proc is not None and self.proc.poll() is None
-            if had_proc and self.proc is not None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
+    def prepare_load_plan(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Pure resolution & validation BEFORE stopping any engine or reserving a job."""
+        with self._state_lock:
+            current_active = dict(self.active_config) if self.state == "ready" else {}
+            current_fp = self._active_fingerprint if (
+                self.state == "ready" and self.proc is not None and self.proc.poll() is None
+            ) else None
+
+        exe, is_patched = self.resolve_engine_exe()
+        hw = self.load_hw_profile()
+        p_cores = int(hw.get("cpu", {}).get("p_core_count", 8))
+        p_mask = str(hw.get("cpu", {}).get("p_core_mask_hex", "0xc03c03"))
+
+        resolved = resolve_engine_config(
+            req,
+            current_active_config=current_active,
+            is_patched=is_patched,
+            default_threads=p_cores,
+            p_core_mask_hex=p_mask,
+            validate_paths=True,
+            default_model=self.default_model,
+            default_dflash=self.default_dflash,
+            default_mmproj=self.default_mmproj,
+        )
+        place_args, place_meta = self._compute_placement_args(resolved)
+        cmd, env_flags = build_engine_launch_spec(
+            resolved,
+            engine_exe=exe,
+            backend_port=self.backend_port,
+            place_args=place_args,
+        )
+        fp = effective_config_fingerprint(
+            resolved,
+            engine_exe=exe,
+            place_args=place_args,
+            env_flags=env_flags,
+        )
+        return {
+            "exe": exe,
+            "is_patched": is_patched,
+            "resolved": resolved,
+            "place_args": place_args,
+            "place_meta": place_meta,
+            "cmd": cmd,
+            "env_flags": env_flags,
+            "fingerprint": fp,
+            "identical_to_active": (current_fp is not None and current_fp == fp),
+        }
+
+    def _probe_backend_health(self, timeout_s: float = 2.0) -> bool:
+        if self._health_probe is not None:
+            return bool(self._health_probe(self.backend_port, timeout_s))
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.backend_port, timeout=timeout_s)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            conn.close()
+            return resp.status == 200 and ('"ok"' in body or '"ready"' in body)
+        except Exception:
+            return False
+
+    def _stop_current_process_unlocked(self) -> bool:
+        """Stops currently running engine process without holding `_state_lock` across `wait()`."""
+        with self._state_lock:
+            proc = self.proc
+            log_fh = self.log_fh
             self.proc = None
-            if self.log_fh:
+            self.log_fh = None
+
+        stopped = _terminate_proc(proc, wait_s=10.0)
+        if stopped:
+            with self._state_lock:
+                self.stop_count += 1
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+        if stopped and self.unload_settle_s > 0:
+            time.sleep(self.unload_settle_s)
+        return stopped
+
+    def _spawn_and_wait_ready(self, plan: dict[str, Any]) -> tuple[subprocess.Popen, Any, bool, float]:
+        exe: Path = plan["exe"]
+        resolved: dict[str, Any] = plan["resolved"]
+        cmd: list[str] = plan["cmd"]
+        env_flags: dict[str, str] = plan["env_flags"]
+
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self.logs_dir / "nine_engine.log"
+        log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+
+        env = os.environ.copy()
+        env["PATH"] = str(exe.parent) + os.pathsep + env.get("PATH", "")
+        env.update(env_flags)
+
+        t0 = time.perf_counter()
+        proc = self._popen_factory(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+        with self._state_lock:
+            self.start_count += 1
+        affinity_applied = apply_p_core_affinity(proc.pid, resolved["p_core_mask_hex"])
+
+        deadline = time.monotonic() + self.load_timeout_s
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
                 try:
-                    self.log_fh.close()
+                    log_fh.close()
                 except Exception:
                     pass
-                self.log_fh = None
-            self.state = "unloaded"
-            self.active_config = {}
-            if had_proc:
-                time.sleep(1.0)
-            return {"status": "unloaded", "gpus": query_live_gpus()}
+                raise RuntimeError(f"Native engine exited during load (code {proc.returncode}); see {log_path}")
+            if self._probe_backend_health(timeout_s=2.0):
+                ready = True
+                break
+            time.sleep(0.15)
+
+        if not ready:
+            _terminate_proc(proc, wait_s=5.0)
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+            raise TimeoutError(f"Native engine timed out waiting for /health after {self.load_timeout_s:.0f}s")
+
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        return proc, log_fh, affinity_applied, elapsed_s
+
+    def _build_active_config_dict(
+        self,
+        plan: dict[str, Any],
+        pid: int,
+        affinity_applied: bool,
+    ) -> dict[str, Any]:
+        resolved = plan["resolved"]
+        return {
+            "profile": resolved["profile"],
+            "model": resolved["model"],
+            "model_name": resolved["model_name"],
+            "model_source": resolved["model_source"],
+            "engine_exe": str(plan["exe"]),
+            "engine_variant": "nine-core-patched" if plan["is_patched"] else "upstream-sm86-sm89",
+            "pid": pid,
+            "p_core_affinity_applied": affinity_applied,
+            "p_core_mask_hex": resolved["p_core_mask_hex"],
+            "threads": resolved["threads"],
+            "parallel": resolved.get("parallel", 1),
+            "ctx": resolved["ctx"],
+            "kv_global": resolved["kv_global"],
+            "kv_swa": resolved["kv_swa"],
+            "batch": resolved["batch"],
+            "ubatch": resolved["ubatch"],
+            "use_dflash": resolved["use_dflash"],
+            "draft_model": resolved["draft_model"],
+            "draft_n_max": resolved["draft_n_max"],
+            "draft_dev": resolved["draft_dev"],
+            "use_vision": resolved["use_vision"],
+            "mmproj": resolved["mmproj"],
+            "use_g256": resolved["use_g256"],
+            "mirror_lm_head": resolved["mirror_lm_head"],
+            "split_mode": resolved["split_mode"],
+            "tensor_split": resolved["tensor_split"],
+            "tensor_overrides": resolved["tensor_overrides"],
+            "env_flags": dict(plan["env_flags"]),
+            "placement": dict(plan["place_meta"]),
+            "adjustments": list(resolved["adjustments"]),
+            "effective_fingerprint": plan["fingerprint"],
+            "cmd": list(plan["cmd"]),
+        }
+
+    def _execute_reserved_load(
+        self,
+        gen: int,
+        plan: dict[str, Any],
+        *,
+        drain_timeout_s: float,
+        fail_if_busy: bool,
+    ) -> dict[str, Any]:
+        t_switch0 = time.perf_counter()
+        try:
+            self._wait_for_inflight_drain(drain_timeout_s, fail_if_busy=fail_if_busy)
+
+            with self._state_lock:
+                if self._active_job is None or self._active_job["gen"] != gen:
+                    raise ManagementConflictError("Stale load job superseded before execution")
+                prev_was_ready = (
+                    self.state == "ready"
+                    and self.proc is not None
+                    and self.proc.poll() is None
+                    and bool(self._active_resolved)
+                )
+                prev_plan: dict[str, Any] | None = None
+                if prev_was_ready:
+                    prev_plan = {
+                        "exe": Path(self.active_config["engine_exe"]),
+                        "is_patched": self.active_config.get("engine_variant") == "nine-core-patched",
+                        "resolved": dict(self._active_resolved),
+                        "place_args": list(self.active_config.get("cmd", [])),
+                        "place_meta": dict(self.active_config.get("placement", {})),
+                        "cmd": list(self.active_config.get("cmd", [])),
+                        "env_flags": dict(self.active_config.get("env_flags", {})),
+                        "fingerprint": self._active_fingerprint,
+                    }
+                self.state = "loading"
+                self.last_error = None
+                self.loading_target = {
+                    "profile": plan["resolved"]["profile"],
+                    "model": plan["resolved"]["model_name"],
+                    "model_source": plan["resolved"]["model_source"],
+                }
+
+            # Unload previous engine cleanly (NEVER double-load into VRAM!)
+            had_prev_proc = self._stop_current_process_unlocked()
+            with self._state_lock:
+                self.active_config = {}
+                self._active_resolved = {}
+                self._active_fingerprint = None
+
+            try:
+                proc, log_fh, affinity_applied, load_s = self._spawn_and_wait_ready(plan)
+            except Exception as load_exc:
+                rollback_info: dict[str, Any] = {
+                    "attempted": False,
+                    "succeeded": False,
+                    "error": None,
+                    "recovery_steps": [
+                        "Inspect logs/nine_engine.log for CUDA/OOM/CLI errors.",
+                        "Verify model path and VRAM headroom via GET /nine/memory.",
+                        "Retry POST /nine/load with a lower-VRAM profile such as LOW_VRAM or BALANCED.",
+                    ],
+                }
+                if prev_plan is not None:
+                    rollback_info["attempted"] = True
+                    rollback_info["target_profile"] = prev_plan["resolved"]["profile"]
+                    rollback_info["target_model"] = prev_plan["resolved"]["model_name"]
+                    try:
+                        rb_proc, rb_log, rb_aff, rb_s = self._spawn_and_wait_ready(prev_plan)
+                        with self._state_lock:
+                            if self._job_gen == gen:
+                                self.proc = rb_proc
+                                self.log_fh = rb_log
+                                self.state = "ready"
+                                self.loaded_at = datetime.datetime.now().isoformat(timespec="seconds")
+                                self.load_duration_s = rb_s
+                                self.last_switch_cost_s = round(time.perf_counter() - t_switch0, 3)
+                                self.loading_target = {}
+                                self.kv_cache_invalidated = True
+                                self.active_config = self._build_active_config_dict(prev_plan, rb_proc.pid, rb_aff)
+                                self._active_resolved = dict(prev_plan["resolved"])
+                                self._active_fingerprint = prev_plan["fingerprint"]
+                                self.last_error = f"Load failed ({load_exc}); rolled back to previous config"
+                                rollback_info["succeeded"] = True
+                                self.last_rollback = rollback_info
+                    except Exception as rb_exc:
+                        rollback_info["succeeded"] = False
+                        rollback_info["error"] = str(rb_exc)
+                        with self._state_lock:
+                            if self._job_gen == gen:
+                                self.state = "error"
+                                self.loading_target = {}
+                                self.last_error = f"Load failed ({load_exc}); rollback also failed ({rb_exc})"
+                                self.last_rollback = rollback_info
+                else:
+                    with self._state_lock:
+                        if self._job_gen == gen:
+                            self.state = "error"
+                            self.loading_target = {}
+                            self.last_error = str(load_exc)
+                            self.last_rollback = rollback_info
+                raise EngineLoadError(str(load_exc), rollback=rollback_info) from load_exc
+
+            switch_cost_s = round(time.perf_counter() - t_switch0, 3)
+            stale = False
+            with self._state_lock:
+                # Generation guard: never let a stale job overwrite newer state
+                if self._job_gen != gen:
+                    stale = True
+                else:
+                    self.proc = proc
+                    self.log_fh = log_fh
+                    self.load_duration_s = load_s
+                    self.last_switch_cost_s = switch_cost_s
+                    self.loaded_at = datetime.datetime.now().isoformat(timespec="seconds")
+                    self.last_error = None
+                    self.loading_target = {}
+                    self.last_adjustments = list(plan["resolved"]["adjustments"])
+                    self.last_rollback = {}
+                    self.kv_cache_invalidated = bool(had_prev_proc)
+                    self.state = "ready"
+                    self.active_config = self._build_active_config_dict(plan, proc.pid, affinity_applied)
+                    self._active_resolved = dict(plan["resolved"])
+                    self._active_fingerprint = plan["fingerprint"]
+
+            if stale:
+                _terminate_proc(proc, wait_s=5.0)
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+                raise ManagementConflictError("Stale load completion discarded due to newer management job")
+
+            st = self.get_status()
+            st["restarted"] = True
+            st["kv_cache_invalidated"] = bool(had_prev_proc)
+            st["switch_cost_s"] = switch_cost_s
+            st["adjustments"] = list(plan["resolved"]["adjustments"])
+            return st
+        finally:
+            with self._state_lock:
+                if self.state == "ready":
+                    self.loading_target = {}
+            self._release_mgmt_job(gen)
 
     def load(self, req: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            self.unload()
-            self.state = "loading"
+        """Synchronously validates, resolves, reserves, drains, and switches the native engine."""
+        if not isinstance(req, dict):
+            raise ConfigValidationError("Request payload must be a JSON object")
+        drain_timeout_s = _opt_float_field(req, "drain_timeout_s", self.default_drain_timeout_s, min_val=0.0)
+        fail_if_busy = _opt_bool_field(req, "fail_if_busy", False)
+        force_restart = _opt_bool_field(req, "force_restart", False)
 
-            profile_name = str(req.get("profile", "BALANCED")).upper()
-            preset = OPERATING_PROFILES.get(profile_name, OPERATING_PROFILES["BALANCED"])
+        # Step 1: Pure config resolution & strict pre-validation (ZERO engine impact on 4xx!)
+        plan = self.prepare_load_plan(req)
 
-            model_path = str(req.get("model", DEFAULT_MODEL))
-            ctx = int(req.get("ctx", preset["ctx"]))
-            kv_global = str(req.get("kv_global", preset["kv_global"]))
-            kv_swa = str(req.get("kv_swa", preset["kv_swa"]))
-            batch = int(req.get("batch", preset["batch"]))
-            ubatch = int(req.get("ubatch", preset["ubatch"]))
-            split_mode = str(req.get("split_mode", preset.get("split_mode", "tensor")))
-            tensor_split = str(req.get("tensor_split", preset.get("tensor_split", "auto")))
-            tensor_overrides = list(req.get("tensor_overrides", []))
-            use_dflash = bool(req.get("use_dflash", preset["use_dflash"]))
-            draft_model = str(req.get("draft_model", DEFAULT_DFLASH))
-            draft_n_max = int(req.get("draft_n_max", preset["draft_n_max"]))
-            draft_dev = str(req.get("draft_dev", "CUDA1"))
-            use_vision = bool(req.get("use_vision", preset["use_vision"]))
-            use_g256 = bool(req.get("use_g256", preset.get("use_g256", False)))
-            mmproj = str(req.get("mmproj", DEFAULT_MMPROJ))
+        # Step 2: Identical effective config -> no-op without stopping engine or losing KV cache!
+        if plan["identical_to_active"] and not force_restart:
+            with self._state_lock:
+                if (
+                    self._active_job is None
+                    and self.state == "ready"
+                    and self._active_fingerprint == plan["fingerprint"]
+                ):
+                    # Update profile label metadata if user requested alias with identical effective args
+                    self.active_config["profile"] = plan["resolved"]["profile"]
+                    self._active_resolved["profile"] = plan["resolved"]["profile"]
+                    self.last_adjustments = list(plan["resolved"]["adjustments"])
+                    self.kv_cache_invalidated = False
+                    st = self.get_status()
+                    st["restarted"] = False
+                    st["reason"] = "identical_effective_config"
+                    st["kv_cache_invalidated"] = False
+                    st["switch_cost_s"] = 0.0
+                    st["adjustments"] = list(plan["resolved"]["adjustments"])
+                    return st
 
-            # Auto-guard extreme contexts (>= 256K): drop DFlash & switch to safe Layer 55/45 or 60/40
-            if ctx >= 524288 and "split_mode" not in req:
-                split_mode = "layer"
-                tensor_split = "55,45" if ctx >= 1048576 else "60,40"
-                use_dflash = False
-            elif ctx >= 262144 and "split_mode" not in req:
-                split_mode = "layer"
-                tensor_split = "70,30"
-                use_dflash = False
+        # Step 3: Reserve exclusive management slot BEFORE any teardown or I/O
+        gen = self._reserve_mgmt_job(
+            "load",
+            target={
+                "profile": plan["resolved"]["profile"],
+                "model": plan["resolved"]["model_name"],
+            },
+        )
+        return self._execute_reserved_load(
+            gen,
+            plan,
+            drain_timeout_s=drain_timeout_s,
+            fail_if_busy=fail_if_busy,
+        )
 
-            # Empirical guard: Q4_G256 is faster at M=1 (Draft OFF), slower than Tensor Core mmq-few at M>=4 (DFlash ON)
-            if use_dflash and use_g256 and "use_g256" not in req:
-                use_g256 = False
+    def load_async(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Validates synchronously (4xx on error) and reserves job BEFORE spawning background thread."""
+        if not isinstance(req, dict):
+            raise ConfigValidationError("Request payload must be a JSON object")
+        drain_timeout_s = _opt_float_field(req, "drain_timeout_s", self.default_drain_timeout_s, min_val=0.0)
+        fail_if_busy = _opt_bool_field(req, "fail_if_busy", False)
+        force_restart = _opt_bool_field(req, "force_restart", False)
 
-            # Phase 8 empirical guard: MoE models stall/slow under -sm tensor on WDDM; use -sm layer 60,40
-            mlow = Path(model_path).name.lower()
-            is_moe_name = any(tag in mlow for tag in ("moe", "-a3b", "-a4b", "a3b-", "a4b-", "mixtral", "gpt-oss"))
-            if is_moe_name and "split_mode" not in req:
-                split_mode = "layer"
-                tensor_split = "60,40"
+        plan = self.prepare_load_plan(req)
+        if plan["identical_to_active"] and not force_restart:
+            with self._state_lock:
+                if (
+                    self._active_job is None
+                    and self.state == "ready"
+                    and self._active_fingerprint == plan["fingerprint"]
+                ):
+                    self.active_config["profile"] = plan["resolved"]["profile"]
+                    self._active_resolved["profile"] = plan["resolved"]["profile"]
+                    self.kv_cache_invalidated = False
+                    return {
+                        "status": "ready",
+                        "restarted": False,
+                        "reason": "identical_effective_config",
+                        "kv_cache_invalidated": False,
+                        "target": {
+                            "profile": plan["resolved"]["profile"],
+                            "model": plan["resolved"]["model_name"],
+                        },
+                        "adjustments": list(plan["resolved"]["adjustments"]),
+                    }
 
-            # Only auto-enable Muse Glimmer DFlash-2 when loading a Muse Glimmer model
-            if use_dflash and ("muse-glimmer" not in mlow) and ("draft_model" not in req):
-                use_dflash = False
+        target = {
+            "profile": plan["resolved"]["profile"],
+            "model": plan["resolved"]["model_name"],
+            "model_source": plan["resolved"]["model_source"],
+        }
+        gen = self._reserve_mgmt_job("load_async", target=target)
+        with self._state_lock:
+            self.last_error = None
+            self.loading_target = dict(target)
 
-            if use_dflash and not Path(draft_model).exists():
-                use_dflash = False
-            if use_vision and not Path(mmproj).exists():
-                use_vision = False
+        def _bg() -> None:
+            try:
+                self._execute_reserved_load(
+                    gen,
+                    plan,
+                    drain_timeout_s=drain_timeout_s,
+                    fail_if_busy=fail_if_busy,
+                )
+            except Exception as exc:
+                with self._state_lock:
+                    if self._job_gen == gen and self.state != "ready":
+                        self.state = "error"
+                        self.last_error = str(exc)
+                    elif self._job_gen == gen:
+                        self.last_error = str(exc)
 
-            exe, is_patched = self.resolve_engine_exe()
-            hw = self.load_hw_profile()
-            p_cores = int(hw.get("cpu", {}).get("p_core_count", 8))
-            p_mask = str(hw.get("cpu", {}).get("p_core_mask_hex", "0xc03c03"))
-            threads = int(req.get("threads", p_cores))
+        threading.Thread(target=_bg, name=f"nine-loader-{gen}", daemon=True).start()
+        return {
+            "status": "loading",
+            "job_gen": gen,
+            "target": target,
+            "effective_fingerprint": plan["fingerprint"],
+            "adjustments": list(plan["resolved"]["adjustments"]),
+        }
 
-            place_args, place_meta = self._compute_placement_args(
-                model_path, profile_name, ctx, kv_global, kv_swa,
-                use_dflash, use_vision, split_mode, tensor_split, tensor_overrides,
+    def unload(self, *, drain_timeout_s: float | None = None, fail_if_busy: bool = False) -> dict[str, Any]:
+        """Safely drains in-flight requests and releases VRAM cleanly."""
+        gen = self._reserve_mgmt_job("unload")
+        try:
+            self._wait_for_inflight_drain(
+                self.default_drain_timeout_s if drain_timeout_s is None else drain_timeout_s,
+                fail_if_busy=fail_if_busy,
+            )
+            had_proc = self._stop_current_process_unlocked()
+            with self._state_lock:
+                self.state = "unloaded"
+                self.active_config = {}
+                self._active_resolved = {}
+                self._active_fingerprint = None
+                self.loading_target = {}
+                self.kv_cache_invalidated = bool(had_proc)
+            return {
+                "status": "unloaded",
+                "stopped": had_proc,
+                "kv_cache_invalidated": bool(had_proc),
+                "gpus": self.telemetry.get_latest().get("gpus", []) if self.enable_gpu_poll else [],
+            }
+        finally:
+            self._release_mgmt_job(gen)
+
+    def start_autotune(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Reserves unified management lock BEFORE starting autotune, restores prior state on exit."""
+        if not isinstance(req, dict):
+            raise ConfigValidationError("Autotune payload must be a JSON object")
+
+        if "profile" in req and req["profile"] is not None:
+            if not isinstance(req["profile"], str) or not req["profile"].strip():
+                raise ConfigValidationError("Field 'profile' must be a non-empty string", field="profile")
+            raw_profile = req["profile"].strip().upper()
+        else:
+            raw_profile = "BALANCED"
+        if raw_profile not in OPERATING_PROFILES:
+            raise ConfigValidationError(
+                f"Unknown profile '{raw_profile}'. Valid profiles: {sorted(OPERATING_PROFILES.keys())}",
+                field="profile",
             )
 
-            cmd = [
-                str(exe),
-                "--host", "127.0.0.1",
-                "--port", str(self.backend_port),
-                "-m", model_path,
-                "-ngl", "999",
-                "-c", str(ctx),
-                "-fa", "on",
-                "-ctk", kv_global,
-                "-ctv", kv_global,
-                "-b", str(batch),
-                "-ub", str(ubatch),
-                "-t", str(threads),
-                "--parallel", "1",
-                "--jinja",
-            ] + place_args
+        with self._state_lock:
+            current_model = self.active_config.get("model") if self.state == "ready" else None
+        if "model" in req and req["model"] is not None:
+            if not isinstance(req["model"], str) or not req["model"].strip():
+                raise ConfigValidationError("Field 'model' must be a non-empty string", field="model")
+            model_path = req["model"].strip()
+            if not Path(model_path).exists():
+                raise ConfigValidationError(f"Model file not found: {model_path}", field="model")
+        elif current_model:
+            model_path = str(current_model)
+        else:
+            model_path = self.default_model
+            if not Path(model_path).exists():
+                raise ConfigValidationError(f"Default model file not found: {model_path}", field="model", status_code=404)
 
-            if is_patched and kv_swa and kv_swa != kv_global:
-                cmd += ["--cache-type-k-swa", kv_swa, "--cache-type-v-swa", kv_swa]
-            if use_dflash and draft_n_max > 0:
-                cmd += [
-                    "--model-draft", draft_model,
-                    "--spec-type", "draft-dflash",
-                    "--spec-draft-n-max", str(draft_n_max),
-                    "-ngld", "999",
-                ]
-                if draft_dev:
-                    cmd += ["-devd", draft_dev]
-            if use_vision:
-                cmd += ["--mmproj", mmproj, "--image-max-tokens", "4096"]
+        timeout_s = _opt_float_field(req, "timeout_s", 1800.0, min_val=0.05)
+        # Winner auto-apply is strictly OFF by default!
+        apply_winner = _opt_bool_field(req, "apply_winner", False)
+        drain_timeout_s = _opt_float_field(req, "drain_timeout_s", self.default_drain_timeout_s, min_val=0.0)
+        fail_if_busy = _opt_bool_field(req, "fail_if_busy", False)
 
-            LOGS_DIR.mkdir(parents=True, exist_ok=True)
-            log_path = LOGS_DIR / "nine_engine.log"
-            self.log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+        target = {"model": Path(model_path).stem, "profile": raw_profile, "apply_winner": apply_winner}
+        gen = self._reserve_mgmt_job("autotune", target=target)
 
-            env = os.environ.copy()
-            env["PATH"] = str(exe.parent) + os.pathsep + env.get("PATH", "")
-            env_flags: dict[str, str] = {}
-            if is_patched:
-                if split_mode == "tensor" and use_dflash:
-                    env["NINE_CORE_MIRROR_LM_HEAD"] = "1"
-                    env_flags["NINE_CORE_MIRROR_LM_HEAD"] = "1"
-                if use_g256:
-                    env["NINE_CORE_G256"] = "1"
-                    env_flags["NINE_CORE_G256"] = "1"
-                else:
-                    env["NINE_CORE_G256"] = "0"
-                    env_flags["NINE_CORE_G256"] = "0"
+        # Wait for in-flight requests synchronously OR hand off cleanly after validating drain
+        try:
+            self._wait_for_inflight_drain(drain_timeout_s, fail_if_busy=fail_if_busy)
+        except Exception:
+            self._release_mgmt_job(gen)
+            raise
 
-            t0 = time.perf_counter()
-            self.proc = subprocess.Popen(cmd, stdout=self.log_fh, stderr=subprocess.STDOUT, env=env)
-            affinity_applied = apply_p_core_affinity(self.proc.pid, p_mask)
+        with self._state_lock:
+            prev_was_ready = (
+                self.state == "ready"
+                and self.proc is not None
+                and self.proc.poll() is None
+                and bool(self._active_resolved)
+            )
+            prev_plan: dict[str, Any] | None = None
+            if prev_was_ready:
+                prev_plan = {
+                    "exe": Path(self.active_config["engine_exe"]),
+                    "is_patched": self.active_config.get("engine_variant") == "nine-core-patched",
+                    "resolved": dict(self._active_resolved),
+                    "place_meta": dict(self.active_config.get("placement", {})),
+                    "cmd": list(self.active_config.get("cmd", [])),
+                    "env_flags": dict(self.active_config.get("env_flags", {})),
+                    "fingerprint": self._active_fingerprint,
+                }
+            self.autotune_last_result = {"status": "running", "job_gen": gen, "profile": raw_profile, "model": model_path}
 
-            # Wait for readiness
-            deadline = time.time() + 240.0
-            ready = False
-            while time.time() < deadline:
-                if self.proc.poll() is not None:
-                    self.state = "error"
-                    raise RuntimeError(f"Native engine exited during load (code {self.proc.returncode}); see {log_path}")
-                try:
-                    conn = http.client.HTTPConnection("127.0.0.1", self.backend_port, timeout=2)
-                    conn.request("GET", "/health")
-                    resp = conn.getresponse()
-                    body = resp.read().decode("utf-8", errors="replace")
-                    conn.close()
-                    if resp.status == 200 and '"ok"' in body:
-                        ready = True
-                        break
-                except Exception:
-                    pass
-                time.sleep(0.4)
-
-            if not ready:
-                self.unload()
-                self.state = "error"
-                raise TimeoutError("Native engine timed out waiting for /health")
-
-            self.load_duration_s = round(time.perf_counter() - t0, 2)
-            self.loaded_at = datetime.datetime.now().isoformat(timespec="seconds")
-            self.last_error = None
-            self.loading_target = {}
-            self.state = "ready"
-            self.active_config = {
-                "profile": profile_name,
-                "model": model_path,
-                "model_name": Path(model_path).stem,
-                "engine_exe": str(exe),
-                "engine_variant": "nine-core-patched" if is_patched else "upstream-sm86-sm89",
-                "pid": self.proc.pid,
-                "p_core_affinity_applied": affinity_applied,
-                "p_core_mask_hex": p_mask,
-                "threads": threads,
-                "ctx": ctx,
-                "kv_global": kv_global,
-                "kv_swa": kv_swa if is_patched else kv_global,
-                "batch": batch,
-                "ubatch": ubatch,
-                "use_dflash": use_dflash,
-                "draft_n_max": draft_n_max if use_dflash else 0,
-                "draft_dev": draft_dev if use_dflash else "",
-                "use_vision": use_vision,
-                "split_mode": split_mode,
-                "env_flags": env_flags,
-                "placement": place_meta,
-                "cmd": cmd,
+        def _run_tune() -> None:
+            restore_info: dict[str, Any] = {
+                "prior_state": "ready" if prev_plan is not None else "unloaded",
+                "restored": False,
+                "error": None,
             }
-            return self.get_status()
+            try:
+                # Release VRAM before running exclusive autotuner
+                self._stop_current_process_unlocked()
+                with self._state_lock:
+                    self.state = "autotuning"
+                    self.active_config = {}
+                    self._active_resolved = {}
+                    self._active_fingerprint = None
+
+                if self._autotune_cmd_builder is not None:
+                    cmd = self._autotune_cmd_builder({"model": model_path, "profile": raw_profile, "req": req})
+                else:
+                    script = ROOT_DIR / "src" / "autotune" / "autotuner.py"
+                    cmd = [sys.executable, str(script), "--model", model_path, "--profile", raw_profile]
+                    if req.get("mode"):
+                        cmd += ["--mode", str(req["mode"])]
+                    if req.get("max_candidates"):
+                        cmd += ["--max-candidates", str(int(req["max_candidates"]))]
+                    if req.get("time_budget_s"):
+                        cmd += ["--time-budget-s", str(float(req["time_budget_s"]))]
+
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                with self._state_lock:
+                    self._autotune_proc = proc
+                try:
+                    out, _ = proc.communicate(timeout=timeout_s)
+                    rc = proc.returncode
+                    if rc == 0:
+                        status_obj = {"status": "ok", "returncode": rc, "output": (out or "")[-2000:], "applied_winner": False}
+                    else:
+                        status_obj = {"status": "error", "returncode": rc, "error": f"autotuner exited with code {rc}", "output": (out or "")[-2000:]}
+                except subprocess.TimeoutExpired:
+                    _terminate_proc(proc, wait_s=5.0, kill_tree=True)
+                    try:
+                        out, _ = proc.communicate(timeout=5.0)
+                    except Exception:
+                        out = ""
+                    status_obj = {"status": "timeout", "error": f"autotuner timed out after {timeout_s}s", "output": (out or "")[-2000:]}
+                finally:
+                    with self._state_lock:
+                        self._autotune_proc = None
+            except Exception as exc:
+                status_obj = {"status": "error", "error": str(exc)}
+            finally:
+                # ALWAYS restore prior operational state (never leave previously loaded model dead, never start if previously unloaded!)
+                try:
+                    if prev_plan is not None:
+                        rb_proc, rb_log, rb_aff, rb_s = self._spawn_and_wait_ready(prev_plan)
+                        with self._state_lock:
+                            self.proc = rb_proc
+                            self.log_fh = rb_log
+                            self.state = "ready"
+                            self.loaded_at = datetime.datetime.now().isoformat(timespec="seconds")
+                            self.load_duration_s = rb_s
+                            self.kv_cache_invalidated = True
+                            self.active_config = self._build_active_config_dict(prev_plan, rb_proc.pid, rb_aff)
+                            self._active_resolved = dict(prev_plan["resolved"])
+                            self._active_fingerprint = prev_plan["fingerprint"]
+                        restore_info["restored"] = True
+                    else:
+                        with self._state_lock:
+                            self.state = "unloaded"
+                        restore_info["restored"] = True
+                except Exception as rest_exc:
+                    restore_info["restored"] = False
+                    restore_info["error"] = str(rest_exc)
+                    with self._state_lock:
+                        self.state = "error"
+                        self.last_error = f"Autotune completed but failed to restore previous engine: {rest_exc}"
+
+                status_obj["restore"] = restore_info
+                with self._state_lock:
+                    self.autotune_last_result = status_obj
+                self._release_mgmt_job(gen)
+
+        threading.Thread(target=_run_tune, name=f"nine-autotune-{gen}", daemon=True).start()
+        return {
+            "status": "started",
+            "job_gen": gen,
+            "model": model_path,
+            "profile": raw_profile,
+            "apply_winner": apply_winner,
+        }
+
+    def shutdown(self) -> None:
+        self.telemetry.stop()
+        with self._state_lock:
+            at_proc = self._autotune_proc
+            self._autotune_proc = None
+        _terminate_proc(at_proc, wait_s=5.0, kill_tree=True)
+        self._stop_current_process_unlocked()
+        with self._state_lock:
+            self.state = "unloaded"
+            self.active_config = {}
+            self._active_resolved = {}
+            self._active_fingerprint = None
+            self._active_job = None
+            self._draining = False
+
+    # ---------- Read-Only Queries & Metrics ----------
+
+    def get_local_models(self, force: bool = False) -> list[dict[str, Any]]:
+        now = time.time()
+        if force or not self._models_cache or (now - self._models_cache_ts) > 60.0:
+            self._models_cache = scan_local_gguf_models()
+            self._models_cache_ts = now
+        return self._models_cache
+
+    def get_autotune_history(self, limit: int = 40) -> dict[str, Any]:
+        db_path = self.autotune_db_path
+        rows: list[dict[str, Any]] = []
+        if db_path.exists():
+            try:
+                conn = sqlite3.connect(str(db_path))
+                conn.row_factory = sqlite3.Row
+                cur = conn.execute(
+                    """
+                    SELECT id, timestamp, model_name, profile, candidate_name, split_mode, tensor_split,
+                           kv_global, kv_swa, draft_n_max, prefill_tps, decode_tps, ttft_ms,
+                           energy_j_per_tok, gpu0_peak_vram_mib, gpu1_peak_vram_mib, score
+                    FROM autotune_runs
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (limit,),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+                conn.close()
+            except Exception:
+                pass
+        with self._state_lock:
+            running = self.autotune_running
+            last_res = dict(self.autotune_last_result)
+        return {
+            "running": running,
+            "last_result": last_res,
+            "runs": rows,
+        }
+
+    def read_logs(self, source: str = "engine", lines: int = 120) -> dict[str, Any]:
+        lines = max(10, min(500, lines))
+        path = self.logs_dir / ("nine_server_stderr.log" if source == "server" else "nine_engine.log")
+        if not path.exists():
+            return {"source": source, "path": str(path), "lines": []}
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return {"source": source, "path": str(path), "total_lines": len(content), "lines": content[-lines:]}
+        except Exception as exc:
+            return {"source": source, "path": str(path), "error": str(exc), "lines": []}
 
     def record_request_metrics(self, entry: dict[str, Any]) -> None:
-        with self._lock:
-            self.total_tokens_generated += int(entry.get("predicted_n", 0) or 0)
+        with self._state_lock:
+            pred = entry.get("predicted_n")
+            if isinstance(pred, int) and pred > 0:
+                self.total_tokens_generated += pred
             self.recent_requests.append(entry)
             if len(self.recent_requests) > 100:
                 self.recent_requests = self.recent_requests[-100:]
 
     def get_status(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             alive = self.proc is not None and self.proc.poll() is None
             if self.state == "ready" and not alive:
                 self.state = "crashed"
-            snap = self.telemetry.get_latest()
-            return {
-                "engine": "NINE-Core",
-                "version": "1.0.0",
-                "state": self.state,
-                "last_error": self.last_error,
-                "loading_target": self.loading_target,
-                "loaded_at": self.loaded_at,
-                "load_duration_s": self.load_duration_s,
-                "active_config": self.active_config,
-                "autotune_running": self.autotune_running,
-                "quality_running": self.quality_running,
-                "total_tokens_generated": self.total_tokens_generated,
-                "cpu_util_pct": snap.get("cpu_util_pct", 0.0),
-                "gpus": snap.get("gpus") or query_live_gpus(),
-                "host_memory": snap.get("host_memory") or query_host_memory(),
-            }
+            state = self.state
+            last_error = self.last_error
+            loading_target = dict(self.loading_target)
+            loaded_at = self.loaded_at
+            load_duration_s = self.load_duration_s
+            active_config = dict(self.active_config)
+            active_job = dict(self._active_job) if self._active_job else None
+            inflight = self._inflight_requests
+            autotune_running = self.autotune_running
+            quality_running = self.quality_running
+            total_tok = self.total_tokens_generated
+            switch_cost_s = self.last_switch_cost_s
+            adjustments = list(self.last_adjustments)
+            rollback = dict(self.last_rollback)
+            kv_inv = self.kv_cache_invalidated
+
+        snap = self.telemetry.get_latest()
+        return {
+            "engine": "NINE-Core",
+            "version": "1.1.0",
+            "state": state,
+            "last_error": last_error,
+            "loading_target": loading_target,
+            "loaded_at": loaded_at,
+            "load_duration_s": load_duration_s,
+            "last_switch_cost_s": switch_cost_s,
+            "kv_cache_invalidated": kv_inv,
+            "auto_switch_enabled": self.auto_switch_enabled,
+            "active_job": active_job,
+            "inflight_requests": inflight,
+            "last_adjustments": adjustments,
+            "last_rollback": rollback,
+            "active_config": active_config,
+            "autotune_running": autotune_running,
+            "quality_running": quality_running,
+            "total_tokens_generated": total_tok,
+            "cpu_util_pct": snap.get("cpu_util_pct", 0.0),
+            "gpus": snap.get("gpus") if snap.get("gpus") else (query_live_gpus() if self.enable_gpu_poll else []),
+            "host_memory": snap.get("host_memory") or query_host_memory(),
+        }
 
     def get_metrics(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             reqs = list(self.recent_requests)
-            avg_dec = sum(r.get("decode_tps", 0.0) for r in reqs) / len(reqs) if reqs else 0.0
-            avg_pp = sum(r.get("prefill_tps", 0.0) for r in reqs) / len(reqs) if reqs else 0.0
-            avg_ttft = sum(r.get("ttft_ms", 0.0) for r in reqs) / len(reqs) if reqs else 0.0
-            acc_vals = [r["draft_acceptance_rate"] for r in reqs if r.get("draft_acceptance_rate") is not None]
-            avg_acc = sum(acc_vals) / len(acc_vals) if acc_vals else None
-            # Rolling DFlash recommendation
-            dflash_advice = "inactive"
-            if self.active_config.get("use_dflash"):
-                if avg_acc is None:
-                    dflash_advice = "collecting_samples"
-                elif avg_acc < 0.15:
-                    dflash_advice = "recommend_disable_low_acceptance"
-                elif avg_acc < 0.35:
-                    dflash_advice = "recommend_shorten_draft_n_4"
-                else:
-                    dflash_advice = "optimal"
-            snap = self.telemetry.get_latest()
-            return {
-                "request_count": len(reqs),
-                "total_tokens_generated": self.total_tokens_generated,
-                "rolling_avg_decode_tps": round(avg_dec, 2),
-                "rolling_avg_prefill_tps": round(avg_pp, 2),
-                "rolling_avg_ttft_ms": round(avg_ttft, 2),
-                "rolling_draft_acceptance": round(avg_acc, 4) if avg_acc is not None else None,
-                "dflash_controller_advice": dflash_advice,
-                "recent_requests": reqs[-20:],
-                "cpu_util_pct": snap.get("cpu_util_pct", 0.0),
-                "gpus": snap.get("gpus") or query_live_gpus(),
-            }
+            use_dflash = bool(self.active_config.get("use_dflash"))
+            total_tok = self.total_tokens_generated
+
+        dec_vals = [float(r["decode_tps"]) for r in reqs if r.get("decode_tps") is not None]
+        pp_vals = [float(r["prefill_tps"]) for r in reqs if r.get("prefill_tps") is not None]
+        ttft_vals = [float(r["ttft_ms"]) for r in reqs if r.get("ttft_ms") is not None]
+        acc_vals = [float(r["draft_acceptance_rate"]) for r in reqs if r.get("draft_acceptance_rate") is not None]
+        missing_timings = sum(1 for r in reqs if r.get("timings_present") is False)
+
+        avg_dec = round(sum(dec_vals) / len(dec_vals), 2) if dec_vals else None
+        avg_pp = round(sum(pp_vals) / len(pp_vals), 2) if pp_vals else None
+        avg_ttft = round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else None
+        avg_acc = round(sum(acc_vals) / len(acc_vals), 4) if acc_vals else None
+
+        dflash_advice = "inactive"
+        if use_dflash:
+            if avg_acc is None:
+                dflash_advice = "collecting_samples"
+            elif avg_acc < 0.15:
+                dflash_advice = "recommend_disable_low_acceptance"
+            elif avg_acc < 0.35:
+                dflash_advice = "recommend_shorten_draft_n_4"
+            else:
+                dflash_advice = "optimal"
+
+        snap = self.telemetry.get_latest()
+        return {
+            "observation_point": "nine_server_proxy",
+            "request_count": len(reqs),
+            "missing_timings_count": missing_timings,
+            "total_tokens_generated": total_tok,
+            "rolling_avg_decode_tps": avg_dec if avg_dec is not None else 0.0,
+            "rolling_avg_prefill_tps": avg_pp if avg_pp is not None else 0.0,
+            "rolling_avg_ttft_ms": avg_ttft if avg_ttft is not None else 0.0,
+            "rolling_avg_decode_tps_opt": avg_dec,
+            "rolling_avg_prefill_tps_opt": avg_pp,
+            "rolling_avg_ttft_ms_opt": avg_ttft,
+            "rolling_draft_acceptance": avg_acc,
+            "dflash_controller_advice": dflash_advice,
+            "recent_requests": reqs[-20:],
+            "cpu_util_pct": snap.get("cpu_util_pct", 0.0),
+            "gpus": snap.get("gpus") if snap.get("gpus") else (query_live_gpus() if self.enable_gpu_poll else []),
+        }
 
 
 def make_handler(mgr: NineCoreEngineManager):
@@ -925,100 +1442,151 @@ def make_handler(mgr: NineCoreEngineManager):
             self.wfile.write(raw)
 
         def _read_json_body(self) -> dict[str, Any]:
-            cl = int(self.headers.get("Content-Length", "0"))
+            raw_cl = self.headers.get("Content-Length", "0")
+            try:
+                cl = int(raw_cl)
+            except ValueError as exc:
+                raise ConfigValidationError(f"Invalid Content-Length header: {raw_cl}") from exc
             if cl <= 0:
                 return {}
             data = self.rfile.read(cl)
-            return json.loads(data.decode("utf-8"))
+            try:
+                parsed = json.loads(data.decode("utf-8"))
+            except Exception as exc:
+                raise ConfigValidationError(f"Invalid JSON request body: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ConfigValidationError("JSON body must be an object")
+            return parsed
 
         def _proxy_to_engine(self, method: str, path: str, body: bytes | None = None) -> None:
-            if mgr.state != "ready":
-                self._send_json(503, {"error": {"message": f"NINE-Core engine is {mgr.state}; POST /nine/load first", "type": "service_unavailable"}})
+            ok, err_code, err_msg = mgr.try_begin_inference()
+            if not ok:
+                self._send_json(err_code, {"error": {"message": err_msg, "type": "service_unavailable"}})
                 return
 
             t0 = time.perf_counter()
-            t_first: float | None = None
             conn = http.client.HTTPConnection("127.0.0.1", mgr.backend_port, timeout=600)
             fwd_headers = {"Content-Type": self.headers.get("Content-Type", "application/json")}
             if body is not None:
                 fwd_headers["Content-Length"] = str(len(body))
+
+            headers_sent = False
+            parser: IncrementalSSEMetricsParser | None = None
+            is_stream = False
             try:
                 conn.request(method, path, body=body, headers=fwd_headers)
                 resp = conn.getresponse()
                 ct = resp.getheader("Content-Type", "application/json")
-                is_stream = "text/event-stream" in ct
+                is_stream = "text/event-stream" in ct.lower()
 
                 self.send_response(resp.status)
                 self.send_header("Content-Type", ct)
                 self.send_header("Access-Control-Allow-Origin", "*")
+
                 if is_stream:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
-                    last_timings: dict[str, Any] = {}
-                    while True:
-                        chunk = resp.read(4096)
-                        if not chunk:
-                            break
-                        if t_first is None:
-                            t_first = time.perf_counter()
-                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    headers_sent = True
+
+                    parser = IncrementalSSEMetricsParser(t0=t0)
+                    client_disconnected = False
+                    upstream_err: str | None = None
+                    try:
+                        for chunk in iter_unbuffered_http_chunks(resp, max_chunk_bytes=4096):
+                            # Feed metrics parser separately (NEVER mutates forwarded bytes!)
+                            try:
+                                parser.feed(chunk)
+                            except Exception:
+                                parser.parse_errors += 1
+                            try:
+                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                client_disconnected = True
+                                conn.close()
+                                break
+                        if not client_disconnected:
+                            try:
+                                self.wfile.write(b"0\r\n\r\n")
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                                client_disconnected = True
+                    except Exception as stream_exc:
+                        upstream_err = str(stream_exc)
+                        self.close_connection = True
+                    finally:
+                        if client_disconnected:
+                            self.close_connection = True
+                        parser.finish(client_disconnected=client_disconnected, upstream_error=upstream_err)
+                        entry = parser.build_metrics_entry(
+                            path=path,
+                            timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
+                        )
+                        mgr.record_request_metrics(entry)
+                else:
+                    payload = resp.read()
+                    t_done = time.perf_counter()
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    headers_sent = True
+                    try:
+                        self.wfile.write(payload)
                         self.wfile.flush()
-                        if b'"timings"' in chunk:
-                            for ln in chunk.decode("utf-8", errors="ignore").splitlines():
-                                if ln.startswith("data:") and '"timings"' in ln:
-                                    try:
-                                        last_timings = json.loads(ln[5:].strip()).get("timings", {})
-                                    except Exception:
-                                        pass
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
-                    if last_timings:
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        pass
+
+                    tim: dict[str, Any] | None = None
+                    usage: dict[str, Any] | None = None
+                    try:
+                        j = json.loads(payload.decode("utf-8", errors="replace"))
+                        if isinstance(j, dict):
+                            if isinstance(j.get("timings"), dict):
+                                tim = j["timings"]
+                            if isinstance(j.get("usage"), dict):
+                                usage = j["usage"]
+                    except Exception:
+                        pass
+
+                    if method == "POST":
+                        tdict = tim or {}
+                        udict = usage or {}
+                        pred_raw = tdict.get("predicted_n", udict.get("completion_tokens"))
+                        prompt_raw = tdict.get("prompt_n", udict.get("prompt_tokens"))
+                        draft_n = int(tdict["draft_n"]) if tdict.get("draft_n") is not None else None
+                        draft_acc = int(tdict["draft_n_accepted"]) if tdict.get("draft_n_accepted") is not None else None
+                        completed_ms = round((t_done - t0) * 1000.0, 2)
                         mgr.record_request_metrics({
                             "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                             "path": path,
-                            "predicted_n": int(last_timings.get("predicted_n", 0) or 0),
-                            "ttft_ms": round(((t_first or time.perf_counter()) - t0) * 1000.0, 1),
-                            "prefill_tps": round(float(last_timings.get("prompt_per_second", 0.0)), 2),
-                            "decode_tps": round(float(last_timings.get("predicted_per_second", 0.0)), 2),
-                            "draft_n": int(last_timings.get("draft_n", 0) or 0),
-                            "draft_n_accepted": int(last_timings.get("draft_n_accepted", 0) or 0),
+                            "observation_point": "nine_server_proxy",
+                            "stream": False,
+                            "timings_present": tim is not None,
+                            "server_completed_ms": completed_ms,
+                            "ttft_ms": None,  # Non-stream response has no incremental TTFT observation
+                            "prompt_n": int(prompt_raw) if prompt_raw is not None else None,
+                            "predicted_n": int(pred_raw) if pred_raw is not None else None,
+                            "prefill_tps": round(float(tdict["prompt_per_second"]), 2) if tdict.get("prompt_per_second") is not None else None,
+                            "decode_tps": round(float(tdict["predicted_per_second"]), 2) if tdict.get("predicted_per_second") is not None else None,
+                            "draft_n": draft_n,
+                            "draft_n_accepted": draft_acc,
                             "draft_acceptance_rate": (
-                                round(last_timings["draft_n_accepted"] / last_timings["draft_n"], 4)
-                                if last_timings.get("draft_n", 0) > 0 else None
+                                round(draft_acc / draft_n, 4)
+                                if (draft_n is not None and draft_acc is not None and draft_n > 0)
+                                else None
                             ),
                         })
-                else:
-                    payload = resp.read()
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    try:
-                        j = json.loads(payload.decode("utf-8", errors="ignore"))
-                        tim = j.get("timings", {})
-                        if tim:
-                            mgr.record_request_metrics({
-                                "ts": datetime.datetime.now().isoformat(timespec="seconds"),
-                                "path": path,
-                                "predicted_n": int(tim.get("predicted_n", 0) or 0),
-                                "ttft_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                                "prefill_tps": round(float(tim.get("prompt_per_second", 0.0)), 2),
-                                "decode_tps": round(float(tim.get("predicted_per_second", 0.0)), 2),
-                                "draft_n": int(tim.get("draft_n", 0) or 0),
-                                "draft_n_accepted": int(tim.get("draft_n_accepted", 0) or 0),
-                                "draft_acceptance_rate": (
-                                    round(tim["draft_n_accepted"] / tim["draft_n"], 4)
-                                    if tim.get("draft_n", 0) > 0 else None
-                                ),
-                            })
-                    except Exception:
-                        pass
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
             except Exception as exc:
-                self._send_json(502, {"error": {"message": f"Backend proxy error: {exc}", "type": "bad_gateway"}})
+                if not headers_sent:
+                    self._send_json(502, {"error": {"message": f"Backend proxy error: {exc}", "type": "bad_gateway"}})
             finally:
-                conn.close()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                mgr.end_inference()
 
         def do_OPTIONS(self) -> None:
             self.send_response(204)
@@ -1032,7 +1600,13 @@ def make_handler(mgr: NineCoreEngineManager):
             p = parsed.path
 
             if p == "/health":
-                self._send_json(200, {"status": "ok" if mgr.state == "ready" else mgr.state, "engine": "NINE-Core"})
+                st = mgr.get_status()
+                self._send_json(200, {
+                    "status": "ok" if st["state"] == "ready" else st["state"],
+                    "engine": "NINE-Core",
+                    "active_job": st["active_job"],
+                    "inflight_requests": st["inflight_requests"],
+                })
             elif p in ("/", "/ui", "/ui/index.html", "/ui/styles.css", "/ui/app.js"):
                 ui_dir = ROOT_DIR / "src" / "server" / "ui"
                 rel = "index.html" if p in ("/", "/ui", "/ui/index.html") else p.split("/ui/", 1)[1]
@@ -1057,7 +1631,7 @@ def make_handler(mgr: NineCoreEngineManager):
                 self._send_json(200, {
                     "profile": mgr.load_hw_profile(),
                     "cpu_util_pct": snap.get("cpu_util_pct", 0.0),
-                    "live_gpus": snap.get("gpus") or query_live_gpus(),
+                    "live_gpus": snap.get("gpus") if snap.get("gpus") else (query_live_gpus() if mgr.enable_gpu_poll else []),
                     "host_memory": snap.get("host_memory") or query_host_memory(),
                 })
             elif p == "/nine/telemetry":
@@ -1067,13 +1641,15 @@ def make_handler(mgr: NineCoreEngineManager):
             elif p == "/nine/metrics":
                 self._send_json(200, mgr.get_metrics())
             elif p == "/nine/profiles":
-                self._send_json(200, {"active": mgr.active_config.get("profile"), "profiles": OPERATING_PROFILES})
+                st = mgr.get_status()
+                self._send_json(200, {"active": st["active_config"].get("profile"), "profiles": OPERATING_PROFILES})
             elif p == "/nine/memory":
                 snap = mgr.telemetry.get_latest()
+                st = mgr.get_status()
                 self._send_json(200, {
-                    "gpus": snap.get("gpus") or query_live_gpus(),
+                    "gpus": snap.get("gpus") if snap.get("gpus") else (query_live_gpus() if mgr.enable_gpu_poll else []),
                     "host_memory": snap.get("host_memory") or query_host_memory(),
-                    "placement": mgr.active_config.get("placement", {}),
+                    "placement": st["active_config"].get("placement", {}),
                 })
             elif p == "/nine/models/local":
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -1115,6 +1691,7 @@ def make_handler(mgr: NineCoreEngineManager):
                                     "ttft_ms": j.get("ttft_ms", {}),
                                     "draft_acceptance_rate": j.get("draft_acceptance_rate"),
                                     "energy_j_per_decode_token": j.get("energy_j_per_decode_token", 0.0),
+                                    "power_scope": j.get("power_scope", "gpu_only_nvidia_smi"),
                                     "telemetry": j.get("telemetry", {}),
                                     "trials": j.get("trials", []),
                                 })
@@ -1122,7 +1699,7 @@ def make_handler(mgr: NineCoreEngineManager):
                             pass
                 self._send_json(200, {"benchmarks": items, "chat_benchmarks": chat_items})
             elif p == "/v1/models":
-                if mgr.state == "ready":
+                if mgr.get_status()["state"] == "ready":
                     self._proxy_to_engine("GET", "/v1/models")
                 else:
                     self._send_json(200, {"object": "list", "data": []})
@@ -1136,24 +1713,52 @@ def make_handler(mgr: NineCoreEngineManager):
             if p == "/nine/load":
                 try:
                     req = self._read_json_body()
-                    if req.get("async"):
-                        self._send_json(202, mgr.load_async(req))
+                    is_async = _opt_bool_field(req, "async", False)
+                    if is_async:
+                        res = mgr.load_async(req)
+                        code = 200 if res.get("restarted") is False else 202
+                        self._send_json(code, res)
                     else:
                         st = mgr.load(req)
                         self._send_json(200, st)
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except ManagementConflictError as exc:
+                    self._send_json(409, {"error": str(exc), "type": "conflict", **exc.details})
+                except EngineLoadError as exc:
+                    self._send_json(500, {"error": str(exc), "type": "load_error", "rollback": exc.rollback})
                 except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
             elif p == "/nine/unload":
-                self._send_json(200, mgr.unload())
+                try:
+                    req = self._read_json_body()
+                    drain_s = _opt_float_field(req, "drain_timeout_s", mgr.default_drain_timeout_s, min_val=0.0) if "drain_timeout_s" in req else None
+                    fail_busy = _opt_bool_field(req, "fail_if_busy", False)
+                    res = mgr.unload(
+                        drain_timeout_s=drain_s,
+                        fail_if_busy=fail_busy,
+                    )
+                    self._send_json(200, res)
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "type": "validation_error"})
+                except ManagementConflictError as exc:
+                    self._send_json(409, {"error": str(exc), "type": "conflict", **exc.details})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
             elif p == "/nine/quality":
                 if mgr.quality_running:
                     self._send_json(409, {"error": "Quality check already running"})
                     return
-                if mgr.state != "ready":
+                if mgr.get_status()["state"] != "ready":
                     self._send_json(503, {"error": f"Engine is {mgr.state}; load a model first"})
                     return
-                req = self._read_json_body()
+                try:
+                    req = self._read_json_body()
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "type": "validation_error"})
+                    return
                 quick = bool(req.get("quick", True))
+
                 def _run_q() -> None:
                     mgr.quality_running = True
                     try:
@@ -1169,31 +1774,20 @@ def make_handler(mgr: NineCoreEngineManager):
                         mgr.quality_last_result = {"error": str(exc)}
                     finally:
                         mgr.quality_running = False
+
                 threading.Thread(target=_run_q, name="nine-quality", daemon=True).start()
                 self._send_json(202, {"status": "started", "quick": quick})
             elif p == "/nine/autotune":
-                if mgr.autotune_running:
-                    self._send_json(409, {"error": "Auto-tuner already running"})
-                    return
-                req = self._read_json_body()
-                model_path = str(req.get("model", DEFAULT_MODEL))
-                profile = str(req.get("profile", "BALANCED"))
-                def _run_tune() -> None:
-                    mgr.autotune_running = True
-                    try:
-                        mgr.unload()
-                        script = ROOT_DIR / "src" / "autotune" / "autotuner.py"
-                        out = subprocess.check_output(
-                            [sys.executable, str(script), "--model", model_path, "--profile", profile],
-                            text=True, stderr=subprocess.STDOUT, timeout=1800,
-                        )
-                        mgr.autotune_last_result = {"status": "ok", "output": out[-2000:]}
-                    except Exception as exc:
-                        mgr.autotune_last_result = {"status": "error", "error": str(exc)}
-                    finally:
-                        mgr.autotune_running = False
-                threading.Thread(target=_run_tune, daemon=True).start()
-                self._send_json(202, {"status": "started", "model": model_path, "profile": profile})
+                try:
+                    req = self._read_json_body()
+                    res = mgr.start_autotune(req)
+                    self._send_json(202, res)
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except ManagementConflictError as exc:
+                    self._send_json(409, {"error": str(exc), "type": "conflict", **exc.details})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
             elif p in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses", "/completion"):
                 cl = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(cl) if cl > 0 else b"{}"
@@ -1233,8 +1827,7 @@ def main() -> int:
 
     def _shutdown(signum: int, frame: Any) -> None:
         print("\n[NINE-Core] Shutting down cleanly...")
-        mgr.telemetry.stop()
-        mgr.unload()
+        mgr.shutdown()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGINT, _shutdown)
@@ -1244,8 +1837,7 @@ def main() -> int:
     try:
         httpd.serve_forever()
     finally:
-        mgr.telemetry.stop()
-        mgr.unload()
+        mgr.shutdown()
     return 0
 
 

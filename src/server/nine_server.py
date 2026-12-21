@@ -74,8 +74,10 @@ from core.file_intel import (  # noqa: E402
     MAX_UPLOAD_BYTES,
     KnowledgeStore,
     analyze_file_bytes,
+    estimate_tokens,
     sanitize_filename,
 )
+from backends.openvino.embed_service import EmbedWorkerClient  # noqa: E402
 from sse_proxy import (  # noqa: E402
     IncrementalSSEMetricsParser,
     iter_unbuffered_http_chunks,
@@ -423,6 +425,31 @@ def _opt_float_field(req: dict[str, Any], field: str, default: float, *, min_val
     return fv
 
 
+def _lexical_features(text: str) -> set[str]:
+    low = text.lower()
+    feats: set[str] = set(re.findall(r"[a-z0-9_]{2,}", low))
+    cjk = "".join(ch for ch in low if "\u3040" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
+    if len(cjk) == 1:
+        feats.add(cjk)
+    for n in (2, 3):
+        for i in range(max(0, len(cjk) - n + 1)):
+            feats.add(cjk[i : i + n])
+    return feats
+
+
+def _cosine_sim(a: list[float], b: list[float]) -> float:
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 1e-12 or nb <= 1e-12:
+        return 0.0
+    return dot / ((na * nb) ** 0.5)
+
+
 class NineCoreEngineManager:
     def __init__(
         self,
@@ -455,6 +482,7 @@ class NineCoreEngineManager:
             knowledge_db_path or (PROFILES_DIR / "knowledge.db"),
             uploads_dir or (PROFILES_DIR / "uploads"),
         )
+        self.embed_worker = EmbedWorkerClient(preferred_backend="auto")
         self.default_model = default_model
         self.default_dflash = default_dflash
         self.default_mmproj = default_mmproj
@@ -1274,6 +1302,10 @@ class NineCoreEngineManager:
 
     def shutdown(self) -> None:
         self.telemetry.stop()
+        try:
+            self.embed_worker.stop()
+        except Exception:
+            pass
         with self._state_lock:
             at_proc = self._autotune_proc
             self._autotune_proc = None
@@ -1324,6 +1356,182 @@ class NineCoreEngineManager:
             "running": running,
             "last_result": last_res,
             "runs": rows,
+        }
+
+    def get_capabilities(self) -> dict[str, Any]:
+        st = self.get_status()
+        active_cfg = st.get("active_config", {})
+        active_model_path = str(active_cfg.get("model", "") or "")
+        active_mmproj = bool(active_cfg.get("use_vision") and active_cfg.get("mmproj"))
+        default_mmproj_ok = Path(self.default_mmproj).exists() if self.default_mmproj else False
+        nomic_gguf = LOCAL_MODELS_DIR / "nomic-ai" / "nomic-embed-text-v1.5-GGUF" / "nomic-embed-text-v1.5.f32.gguf"
+        emb_status = self.embed_worker.status(probe_start=False)
+        engine_ready = st["state"] == "ready"
+        return {
+            "engine": "NINE-Core",
+            "version": "1.1.0",
+            "auxiliary_priority_policy": "llm_first",
+            "llm": {
+                "state": st["state"],
+                "ready": engine_ready,
+                "active_model": active_model_path or None,
+                "active_ctx": active_cfg.get("ctx", 0),
+                "active_profile": active_cfg.get("profile"),
+                "is_patched": bool(active_cfg.get("is_patched", self.prefer_patched)),
+                "is_embedding_model": "embed" in active_model_path.lower(),
+            },
+            "vision": {
+                "supported_active": active_mmproj,
+                "mmproj_loaded": active_mmproj,
+                "mmproj_available_on_disk": default_mmproj_ok,
+                "default_mmproj_path": self.default_mmproj if default_mmproj_ok else None,
+            },
+            "embeddings": {
+                **emb_status,
+                "llama_embed_gguf_available": nomic_gguf.exists(),
+                "llama_embed_gguf_path": str(nomic_gguf) if nomic_gguf.exists() else None,
+                "gpu_vram_used_mib": 0,
+                "note": "Auxiliary OpenVINO worker uses NPU/CPU only (zero CUDA VRAM contention with LLM).",
+            },
+            "rerank": {
+                "available": True,
+                "mode": "hybrid_dense_lexical" if emb_status.get("available") else "lexical_only",
+                "cross_encoder_loaded": False,
+            },
+            "tokenize": {
+                "exact_available": engine_ready,
+                "fallback_estimated": True,
+            },
+        }
+
+    def compute_embeddings(self, texts: list[str], *, use_cache: bool = True) -> dict[str, Any]:
+        if not texts:
+            return {
+                "object": "list",
+                "data": [],
+                "model": "sentence-transformers/all-MiniLM-L6-v2",
+                "dim": 384,
+                "backend": "none",
+                "device": "none",
+                "multilingual": False,
+                "latency_ms": 0.0,
+                "cached_count": 0,
+                "computed_count": 0,
+            }
+        res = self.embed_worker.embed(texts, use_cache=use_cache)
+        return {
+            "object": "list",
+            "data": [
+                {"object": "embedding", "index": i, "embedding": vec}
+                for i, vec in enumerate(res["embeddings"])
+            ],
+            "model": res["model"],
+            "dim": res["dim"],
+            "backend": res["backend"],
+            "device": res["device"],
+            "model_file": res.get("model_file"),
+            "multilingual": res["multilingual"],
+            "latency_ms": res["latency_ms"],
+            "cached_count": res["cached_count"],
+            "computed_count": res["computed_count"],
+        }
+
+    def rerank_documents(
+        self,
+        query: str,
+        docs: list[str],
+        *,
+        top_n: int | None = None,
+        use_dense: bool = True,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        if not docs:
+            return {
+                "results": [],
+                "method": "lexical_only",
+                "cross_encoder_loaded": False,
+                "latency_ms": 0.0,
+            }
+        q_low = query.lower().strip()
+        q_feats = _lexical_features(q_low)
+        lex_scores: list[float] = []
+        for d in docs:
+            d_low = d.lower()
+            d_feats = _lexical_features(d_low)
+            if not q_feats:
+                lex_scores.append(0.0)
+                continue
+            overlap = len(q_feats & d_feats) / max(1, len(q_feats))
+            phrase_bonus = 0.25 if (q_low and q_low in d_low) else 0.0
+            lex_scores.append(round(min(1.0, overlap + phrase_bonus), 6))
+
+        dense_scores: list[float | None] = [None] * len(docs)
+        used_dense = False
+        dense_backend = None
+        if use_dense and len(docs) <= 63:
+            try:
+                emb_res = self.embed_worker.embed([query, *docs], use_cache=True)
+                q_vec = emb_res["embeddings"][0]
+                for i in range(len(docs)):
+                    dense_scores[i] = round(max(0.0, _cosine_sim(q_vec, emb_res["embeddings"][i + 1])), 6)
+                used_dense = True
+                dense_backend = f"{emb_res['backend']}:{emb_res['device']}"
+            except Exception:
+                used_dense = False
+
+        # Adaptive fusion: CJK-heavy queries lean more on lexical bigram/trigram overlap
+        cjk_ratio = sum(1 for ch in query if "\u3040" <= ch <= "\u9fff") / max(1, len(query))
+        lex_w = 0.7 if cjk_ratio > 0.25 else 0.4
+        dense_w = 1.0 - lex_w
+
+        scored: list[dict[str, Any]] = []
+        for i, lex_s in enumerate(lex_scores):
+            d_s = dense_scores[i]
+            final_s = (lex_w * lex_s + dense_w * d_s) if (used_dense and d_s is not None) else lex_s
+            scored.append({
+                "index": i,
+                "score": round(final_s, 6),
+                "lexical_score": lex_s,
+                "dense_score": d_s,
+            })
+        scored.sort(key=lambda r: r["score"], reverse=True)
+        if top_n is not None and top_n > 0:
+            scored = scored[:top_n]
+        return {
+            "results": scored,
+            "method": "dense+lexical_hybrid" if used_dense else "lexical_only",
+            "dense_backend": dense_backend,
+            "lexical_weight": lex_w if used_dense else 1.0,
+            "dense_weight": dense_w if used_dense else 0.0,
+            "cross_encoder_loaded": False,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    def tokenize_text(self, text: str) -> dict[str, Any]:
+        st = self.get_status()
+        if st["state"] == "ready":
+            try:
+                body = json.dumps({"content": text}).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", self.backend_port, timeout=10)
+                conn.request("POST", "/tokenize", body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+                resp = conn.getresponse()
+                raw = resp.read()
+                conn.close()
+                if resp.status == 200:
+                    parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                    tokens = parsed.get("tokens", [])
+                    if isinstance(tokens, list):
+                        return {
+                            "count": len(tokens),
+                            "is_estimated": False,
+                            "source": "llama_server",
+                        }
+            except Exception:
+                pass
+        return {
+            "count": estimate_tokens(text),
+            "is_estimated": True,
+            "source": "conservative_cjk_estimate",
         }
 
     def read_logs(self, source: str = "engine", lines: int = 120) -> dict[str, Any]:
@@ -1683,6 +1891,8 @@ def make_handler(
                 self._send_json(200, {"latest": mgr.telemetry.get_latest(), "history": mgr.telemetry.get_history()})
             elif p == "/nine/status":
                 self._send_json(200, mgr.get_status())
+            elif p == "/nine/capabilities":
+                self._send_json(200, mgr.get_capabilities())
             elif p == "/nine/metrics":
                 self._send_json(200, mgr.get_metrics())
             elif p == "/nine/profiles":
@@ -1977,7 +2187,88 @@ def make_handler(
                         shutdown_cb()
 
                 threading.Thread(target=_do_shutdown, name="nine-kill-switch", daemon=True).start()
-            elif p in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses", "/completion"):
+            elif p == "/nine/embeddings":
+                try:
+                    req = self._read_json_body()
+                    raw_in = req.get("input", [])
+                    if isinstance(raw_in, str):
+                        texts = [raw_in]
+                    elif isinstance(raw_in, list) and all(isinstance(x, str) for x in raw_in):
+                        texts = raw_in
+                    else:
+                        raise ConfigValidationError("'input' must be a string or list of strings", field="input")
+                    if len(texts) > 64:
+                        raise ConfigValidationError("Maximum batch size is 64 texts", field="input", status_code=413)
+                    use_cache = _opt_bool_field(req, "use_cache", True)
+                    res = mgr.compute_embeddings(texts, use_cache=use_cache)
+                    self._send_json(200, res)
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except RuntimeError as exc:
+                    self._send_json(503, {"error": str(exc), "type": "auxiliary_unavailable"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p == "/nine/rerank":
+                try:
+                    req = self._read_json_body()
+                    query = str(req.get("query", ""))
+                    raw_docs = req.get("documents", [])
+                    if not isinstance(raw_docs, list):
+                        raise ConfigValidationError("'documents' must be a list", field="documents")
+                    docs: list[str] = []
+                    for d in raw_docs:
+                        if isinstance(d, str):
+                            docs.append(d)
+                        elif isinstance(d, dict) and isinstance(d.get("text"), str):
+                            docs.append(d["text"])
+                        else:
+                            raise ConfigValidationError("Each document must be a string or {text: str}", field="documents")
+                    top_n = int(req["top_n"]) if req.get("top_n") is not None else None
+                    use_dense = _opt_bool_field(req, "use_dense", True)
+                    res = mgr.rerank_documents(query, docs, top_n=top_n, use_dense=use_dense)
+                    self._send_json(200, res)
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p == "/nine/tokenize":
+                try:
+                    req = self._read_json_body()
+                    txt = req.get("content") if req.get("content") is not None else req.get("text", "")
+                    if not isinstance(txt, str):
+                        raise ConfigValidationError("'content' or 'text' must be a string", field="content")
+                    self._send_json(200, mgr.tokenize_text(txt))
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p == "/v1/embeddings":
+                try:
+                    req = self._read_json_body()
+                    req_model = str(req.get("model", "")).lower()
+                    st = mgr.get_status()
+                    active_is_embed = st["state"] == "ready" and "embed" in str(st.get("active_config", {}).get("model", "")).lower()
+                    if active_is_embed and "minilm" not in req_model:
+                        raw = json.dumps(req).encode("utf-8")
+                        self._proxy_to_engine("POST", p, body=raw)
+                    else:
+                        raw_in = req.get("input", [])
+                        if isinstance(raw_in, str):
+                            texts = [raw_in]
+                        elif isinstance(raw_in, list) and all(isinstance(x, str) for x in raw_in):
+                            texts = raw_in
+                        else:
+                            raise ConfigValidationError("'input' must be a string or list of strings", field="input")
+                        if len(texts) > 64:
+                            raise ConfigValidationError("Maximum batch size is 64 texts", field="input", status_code=413)
+                        self._send_json(200, mgr.compute_embeddings(texts, use_cache=True))
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except RuntimeError as exc:
+                    self._send_json(503, {"error": str(exc), "type": "auxiliary_unavailable"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/completion"):
                 try:
                     cl = int(self.headers.get("Content-Length", "0"))
                 except ValueError:

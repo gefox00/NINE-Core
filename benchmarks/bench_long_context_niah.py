@@ -28,7 +28,6 @@ import datetime
 import json
 import random
 import subprocess
-import sys
 import time
 import urllib.request
 from pathlib import Path

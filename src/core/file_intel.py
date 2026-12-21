@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import gzip
 import hashlib
 import html.parser
 import io
@@ -547,6 +548,71 @@ def _parse_image(data: bytes, mime_type: str) -> tuple[dict[str, Any], str | Non
     return stats, data_url, note
 
 
+try:
+    from compression import zstd as _stdlib_zstd  # Python 3.14+
+except Exception:  # pragma: no cover
+    _stdlib_zstd = None  # type: ignore[assignment]
+
+MAX_BLEND_PEEK_BYTES = 256 * 1024  # Bounded header decompression against zstd/gzip bombs
+
+
+def inspect_blend_header(data: bytes) -> dict[str, Any]:
+    """Detects uncompressed, gzip, and Zstandard-compressed .blend headers safely with bounded peek."""
+    if not data:
+        return {"is_blend": False, "compression": "none", "error": "empty_file"}
+
+    raw_head = b""
+    compression = "none"
+    if data[:7] == b"BLENDER":
+        raw_head = data[:64]
+        compression = "none"
+    elif data[:2] == b"\x1f\x8b":
+        compression = "gzip"
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gf:
+                raw_head = gf.read(64)
+        except Exception as exc:
+            return {"is_blend": False, "compression": "gzip", "error": f"gzip_decode_failed: {exc}"}
+    elif data[:4] == b"\x28\xb5\x2f\xfd":
+        compression = "zstd"
+        if _stdlib_zstd is not None:
+            try:
+                dec = _stdlib_zstd.ZstdDecompressor()
+                raw_head = dec.decompress(data[: min(len(data), MAX_BLEND_PEEK_BYTES)], max_length=64)
+            except Exception as exc:
+                return {"is_blend": False, "compression": "zstd", "error": f"zstd_decode_failed: {exc}"}
+        else:
+            return {
+                "is_blend": True,
+                "compression": "zstd",
+                "blender_version": "unknown",
+                "header": "",
+                "support_level": "header_only",
+                "note": "Python compression.zstd unavailable; Zstandard magic detected (requires Blender CLI or Python 3.14).",
+            }
+    else:
+        return {"is_blend": False, "compression": "unknown", "magic_hex": data[:16].hex(" ")}
+
+    if raw_head[:7] != b"BLENDER":
+        return {"is_blend": False, "compression": compression, "error": "not_blender_magic_after_decompress"}
+
+    hdr_str = raw_head[:24].decode("ascii", errors="replace")
+    vm = re.search(r"v(\d{2})(\d{2})", hdr_str)
+    if vm:
+        bver = f"{int(vm.group(1))}.{int(vm.group(2))}"
+    else:
+        vm2 = re.search(r"v(\d)(\d{2})", hdr_str)
+        bver = f"{int(vm2.group(1))}.{int(vm2.group(2))}" if vm2 else "unknown"
+    return {
+        "is_blend": True,
+        "compression": compression,
+        "blender_version": bver,
+        "header": hdr_str[:17],
+        "support_level": "header_only",
+        "note": "Header decoded in NINE-Core; full bpy scene/rig/animation structural extraction runs in NINE-Agent.",
+    }
+
+
 def _parse_3d_or_binary(data: bytes, ext: str) -> tuple[dict[str, Any], str]:
     if ext == ".stl":
         if data[:5].lower() == b"solid" and b"facet normal" in data[:1024].lower():
@@ -587,7 +653,7 @@ def _parse_3d_or_binary(data: bytes, ext: str) -> tuple[dict[str, Any], str]:
 
     if ext == ".glb" and len(data) >= 20 and data[:4] == b"glTF":
         ver, total_len, chunk_len, chunk_type = struct.unpack_from("<IIII", data, 4)
-        stats = {"format": "GLB (glTF Binary)", "version": ver, "total_length": total_len}
+        stats: dict[str, Any] = {"format": "GLB (glTF Binary)", "version": ver, "total_length": total_len}
         if chunk_type == 0x4E4F534A and 20 + chunk_len <= len(data):
             try:
                 j = json.loads(data[20:20 + chunk_len].decode("utf-8", errors="ignore"))
@@ -595,9 +661,14 @@ def _parse_3d_or_binary(data: bytes, ext: str) -> tuple[dict[str, Any], str]:
                 stats["meshes"] = len(j.get("meshes", []))
                 stats["materials"] = len(j.get("materials", []))
                 stats["animations"] = len(j.get("animations", []))
+                stats["skins"] = len(j.get("skins", []))
+                stats["textures"] = len(j.get("textures", []))
+                stats["node_names"] = [str(n.get("name", "")) for n in j.get("nodes", []) if n.get("name")][:60]
+                stats["material_names"] = [str(m.get("name", "")) for m in j.get("materials", []) if m.get("name")][:60]
+                stats["animation_names"] = [str(a.get("name", "")) for a in j.get("animations", []) if a.get("name")][:60]
             except Exception:
                 pass
-        return stats, f"GLB v{ver}: meshes={stats.get('meshes', '?')}, nodes={stats.get('nodes', '?')}"
+        return stats, f"GLB v{ver}: meshes={stats.get('meshes', '?')}, nodes={stats.get('nodes', '?')}, materials={stats.get('materials', '?')}, animations={stats.get('animations', '?')}"
 
     if ext == ".obj":
         txt, _ = _decode_text_bytes(data)
@@ -622,8 +693,20 @@ def _parse_3d_or_binary(data: bytes, ext: str) -> tuple[dict[str, Any], str]:
             "kv_count": n_kv,
         }, f"GGUF v{ver}: tensors={n_tensors}, kv={n_kv}"
 
-    if ext == ".blend" and data[:7] == b"BLENDER":
-        return {"format": "Blender Scene", "header": data[:12].decode("ascii", errors="replace")}, "Blender .blend ファイル"
+    if ext == ".blend" or data[:7] == b"BLENDER" or data[:4] == b"\x28\xb5\x2f\xfd":
+        binfo = inspect_blend_header(data)
+        if binfo.get("is_blend"):
+            return (
+                {
+                    "format": "Blender Scene",
+                    "compression": binfo.get("compression", "none"),
+                    "blender_version": binfo.get("blender_version", "unknown"),
+                    "header": binfo.get("header", ""),
+                    "support_level": binfo.get("support_level", "header_only"),
+                    "note": binfo.get("note", ""),
+                },
+                f"Blender .blend ファイル (ver={binfo.get('blender_version', 'unknown')}, compression={binfo.get('compression', 'none')})",
+            )
 
     return {
         "format": "binary",
@@ -701,7 +784,36 @@ def analyze_file_bytes(filename: str, data: bytes, mime_type: str | None = None)
         result["kind"] = "model3d"
         m_stats, desc = _parse_3d_or_binary(data, ext)
         result["stats"] = m_stats
-        result["extraction_status"] = "metadata_only"
+        fmt = str(m_stats.get("format", ""))
+        if fmt == "binary":
+            result["extraction_status"] = "unsupported"
+            result["support_level"] = "unsupported"
+            result["summary"] = f"{safe_name} — {desc}"
+            return result
+        is_struct = fmt in ("GLB (glTF Binary)", "STL (Binary)", "OBJ", "PLY", "GGUF")
+        sup_lvl = "structural" if is_struct else str(m_stats.get("support_level", "header_only"))
+        result["support_level"] = sup_lvl
+        result["extraction_status"] = "ok" if is_struct else "header_only"
+        desc_lines = [f"# 3D/Model Artifact: {safe_name}", f"Format: {fmt}", f"Summary: {desc}"]
+        for key in ("blender_version", "compression", "meshes", "nodes", "materials", "animations", "skins", "triangles", "vertices", "faces", "bbox", "node_names", "material_names", "animation_names", "tensor_count", "kv_count"):
+            if key in m_stats and m_stats[key] not in (None, [], ""):
+                desc_lines.append(f"{key}: {m_stats[key]}")
+        if m_stats.get("note"):
+            desc_lines.append(f"Note: {m_stats['note']}")
+        sem_text = "\n".join(desc_lines)
+        result["text_extracted"] = sem_text
+        result["preview"] = sem_text[:1200]
+        result["knowledge_artifact"] = {
+            "source": safe_name,
+            "source_hash": sha256,
+            "analyzer": "nine_core_file_intel",
+            "support_level": sup_lvl,
+            "extraction_status": result["extraction_status"],
+            "structured_data": m_stats,
+            "semantic_description": sem_text,
+            "operation_kind": "analysis_artifact",
+            "model_weights_modified": False,
+        }
         result["summary"] = f"{safe_name} — {desc}"
         return result
 
@@ -1133,6 +1245,9 @@ class KnowledgeStore:
             "chunk_count": len(chunks),
             "char_count": len(body),
             "embedding_model": HYBRID_MODEL_NAME,
+            "operation_kind": "knowledge_registration",
+            "authority": "standalone_core",
+            "model_weights_modified": False,
         }
 
     def stats(self) -> dict[str, Any]:

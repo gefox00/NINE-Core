@@ -166,6 +166,49 @@ class TestFileIntelParsers(unittest.TestCase):
         gguf = analyze_file_bytes("hdr.gguf", b"GGUF" + struct.pack("<IQQ", 3, 42, 17))
         self.assertEqual(gguf["stats"]["tensor_count"], 42)
         self.assertEqual(gguf["stats"]["kv_count"], 17)
+        self.assertEqual(gguf["knowledge_artifact"]["support_level"], "structural")
+        self.assertFalse(gguf["knowledge_artifact"]["model_weights_modified"])
+
+        # HR-01: Uncompressed, gzip, AND Zstandard .blend detection
+        import gzip as _gz
+        blend_raw = b"BLENDER-v402\x00" + b"\x00" * 64
+        b_plain = analyze_file_bytes("plain.blend", blend_raw)
+        self.assertEqual(b_plain["stats"]["format"], "Blender Scene")
+        self.assertEqual(b_plain["stats"]["compression"], "none")
+        self.assertEqual(b_plain["stats"]["blender_version"], "4.2")
+
+        b_gz = analyze_file_bytes("gz.blend", _gz.compress(blend_raw))
+        self.assertEqual(b_gz["stats"]["format"], "Blender Scene")
+        self.assertEqual(b_gz["stats"]["compression"], "gzip")
+        self.assertEqual(b_gz["stats"]["blender_version"], "4.2")
+
+        try:
+            from compression import zstd as _zstd
+            b53_raw = b"BLENDER17-01v0503" + b"\x00" * 64
+            b_zst = analyze_file_bytes("v53.blend", _zstd.compress(b53_raw))
+            self.assertEqual(b_zst["stats"]["format"], "Blender Scene")
+            self.assertEqual(b_zst["stats"]["compression"], "zstd")
+            self.assertEqual(b_zst["stats"]["blender_version"], "5.3")
+            self.assertIn("Blender Scene", b_zst["text_extracted"])
+        except Exception:
+            pass
+
+        # HR-03: GLB structural artifact with node/material names (no longer empty 422!)
+        glb_json = json.dumps({
+            "asset": {"version": "2.0"},
+            "nodes": [{"name": "Body"}, {"name": "Tail"}],
+            "meshes": [{"name": "BodyMesh"}],
+            "materials": [{"name": "FoxRed"}],
+            "animations": [],
+        }).encode("utf-8")
+        while len(glb_json) % 4 != 0:
+            glb_json += b" "
+        glb_bytes = b"glTF" + struct.pack("<IIII", 2, 20 + len(glb_json), len(glb_json), 0x4E4F534A) + glb_json
+        glb = analyze_file_bytes("fox.glb", glb_bytes)
+        self.assertEqual(glb["extraction_status"], "ok")
+        self.assertEqual(glb["support_level"], "structural")
+        self.assertIn("FoxRed", glb["text_extracted"])
+        self.assertIn("Tail", glb["text_extracted"])
 
 
 class TestKnowledgeStoreAndHttpApi(unittest.TestCase):

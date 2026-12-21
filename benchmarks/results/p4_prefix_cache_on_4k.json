@@ -1,0 +1,190 @@
+{
+  "label": "p4_prefix_cache_on_4k",
+  "timestamp": "2026-12-21T09:42:34",
+  "server_exe": "<NINE_CORE_ROOT>\\build-patched\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "32768",
+    "-sm",
+    "tensor",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "q4_1",
+    "-ctv",
+    "q4_1",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "65,35",
+    "--cache-type-k-swa",
+    "f16",
+    "--cache-type-v-swa",
+    "f16",
+    "--model-draft",
+    "<NINE_CORE_ROOT>\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "--spec-type",
+    "draft-dflash",
+    "--spec-draft-n-max",
+    "15",
+    "-ngld",
+    "999",
+    "-devd",
+    "CUDA1"
+  ],
+  "env_vars": {
+    "NINE_CORE_MIRROR_LM_HEAD": "1",
+    "NINE_CORE_G256": "0"
+  },
+  "runs": 4,
+  "decode_tokens": 128,
+  "cache_prompt": true,
+  "cases": [
+    {
+      "target_prompt_tokens": 4096,
+      "actual_prompt_tokens_avg": 1704.8,
+      "decode_tokens": 128,
+      "prefill_tps": {
+        "avg": 214.615,
+        "median": 8.855,
+        "min": 8.7,
+        "max": 832.05,
+        "stdev": 411.623,
+        "p95": 832.05
+      },
+      "decode_tps": {
+        "avg": 58.38,
+        "median": 58.405,
+        "min": 57.65,
+        "max": 59.06,
+        "stdev": 0.576,
+        "p95": 59.06
+      },
+      "ttft_ms": {
+        "avg": 2231.91,
+        "median": 209.71,
+        "min": 205.51,
+        "max": 8302.71,
+        "stdev": 4047.201,
+        "p95": 8302.71
+      },
+      "total_latency_ms": {
+        "avg": 4333.085,
+        "median": 2323.43,
+        "min": 2306.04,
+        "max": 10379.44,
+        "stdev": 4030.93,
+        "p95": 10379.44
+      },
+      "energy_j_per_decode_token": 4.36,
+      "telemetry": {
+        "sample_count": 71,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 11767.0,
+            "min_vram_free_mib": 4295.0,
+            "avg_power_w": 136.73,
+            "peak_power_w": 147.75,
+            "peak_temp_c": 60.4,
+            "avg_clock_gr_mhz": 2910.0,
+            "avg_util_pct": 50.5
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 8554.0,
+            "min_vram_free_mib": 3560.0,
+            "avg_power_w": 117.8,
+            "peak_power_w": 124.96,
+            "peak_temp_c": 71.3,
+            "avg_clock_gr_mhz": 2038.2,
+            "avg_util_pct": 77.0
+          }
+        ],
+        "total_avg_gpu_power_w": 254.53
+      },
+      "trials": [
+        {
+          "prompt_n": 6816,
+          "prompt_ms": 8191.77,
+          "prompt_tps": 832.05,
+          "predicted_n": 128,
+          "predicted_ms": 2150.4,
+          "decode_tps": 59.06,
+          "ttft_ms": 8302.71,
+          "total_ms": 10379.44,
+          "draft_n": 468,
+          "draft_n_accepted": 94,
+          "draft_acceptance_rate": 0.2009,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\nRTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6) で Meta Muse Glimmer 1.5 30B を推論する際のボトルネック分析。"
+        },
+        {
+          "prompt_n": 1,
+          "prompt_ms": 113.62,
+          "prompt_tps": 8.8,
+          "predicted_n": 128,
+          "predicted_ms": 2174.6,
+          "decode_tps": 58.4,
+          "ttft_ms": 205.51,
+          "total_ms": 2308.72,
+          "draft_n": 487,
+          "draft_n_accepted": 93,
+          "draft_acceptance_rate": 0.191,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\nRTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6) で Meta Muse Glimmer 1.5 30B を推論する際のボトルネック分析。"
+        },
+        {
+          "prompt_n": 1,
+          "prompt_ms": 112.28,
+          "prompt_tps": 8.91,
+          "predicted_n": 128,
+          "predicted_ms": 2174.23,
+          "decode_tps": 58.41,
+          "ttft_ms": 207.41,
+          "total_ms": 2306.04,
+          "draft_n": 487,
+          "draft_n_accepted": 93,
+          "draft_acceptance_rate": 0.191,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\nRTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6) で Meta Muse Glimmer 1.5 30B を推論する際のボトルネック分析。"
+        },
+        {
+          "prompt_n": 1,
+          "prompt_ms": 115.0,
+          "prompt_tps": 8.7,
+          "predicted_n": 128,
+          "predicted_ms": 2203.07,
+          "decode_tps": 57.65,
+          "ttft_ms": 212.01,
+          "total_ms": 2338.14,
+          "draft_n": 487,
+          "draft_n_accepted": 93,
+          "draft_acceptance_rate": 0.191,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\nRTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6) で Meta Muse Glimmer 1.5 30B を推論する際のボトルネック分析。"
+        }
+      ],
+      "draft_acceptance_rate": {
+        "avg": 0.193,
+        "median": 0.191,
+        "min": 0.191,
+        "max": 0.201,
+        "stdev": 0.005,
+        "p95": 0.201
+      }
+    }
+  ],
+  "model_load_s": 9.7
+}

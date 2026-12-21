@@ -1,0 +1,64 @@
+{
+  "schema_version": "nine_model_analysis_v1",
+  "model_path": "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "gguf_version": 3,
+  "architecture": "muse-glimmer",
+  "model_class": "Dense-Hybrid-SWA",
+  "name": "Muse-Glimmer-1.5-30B-INT4 Q4_K",
+  "license": "apache-2.0",
+  "total_params": 27854794240,
+  "total_weight_bytes": 15673149440,
+  "total_weight_gib": 14.5968,
+  "hparams": {
+    "n_layers": 52,
+    "n_swa_layers": 39,
+    "n_global_layers": 13,
+    "sliding_window": 2048,
+    "n_embd": 6656,
+    "n_ff": 19968,
+    "n_head": 32,
+    "n_kv_head": 2,
+    "gqa_ratio": 16,
+    "head_dim": 128,
+    "vocab_size": 202048,
+    "context_length": 1048576,
+    "rope_freq_base": 500000.0,
+    "n_experts": 0,
+    "n_active_experts": 0
+  },
+  "q4k_uniform_g256_audit": {
+    "full_scan": true,
+    "tensors_checked": 418,
+    "tensors_uniform": 418,
+    "blocks_checked": 108802304,
+    "blocks_uniform": 108802304,
+    "is_lossless_g256_eligible": true,
+    "repack_savings_mib": 1245.14,
+    "repacked_total_gib": 13.3808
+  },
+  "weight_distribution_mib": {
+    "attn": {"mib": 2376.56, "pct": 15.90},
+    "embed": {"mib": 721.42, "pct": 4.83},
+    "ffn": {"mib": 11122.31, "pct": 74.41},
+    "lm_head": {"mib": 721.42, "pct": 4.83},
+    "norm": {"mib": 5.36, "pct": 0.04}
+  },
+  "quant_types": {
+    "F32": {"tensors": 313, "mib": 5.36},
+    "Q4_K": {"tensors": 418, "mib": 14941.72}
+  },
+  "per_layer_avg_mib": 259.594,
+  "embed_mib": 721.424,
+  "lm_head_mib": 721.424,
+  "kv_cache_estimates_mib": {
+    "8192": {"f16_all": 201.5, "q8_global_f16_swa": 152.8, "q4_1_global_f16_swa": 130.0, "q4_1_all": 63.0},
+    "16384": {"f16_all": 305.5, "q8_global_f16_swa": 208.0, "q4_1_global_f16_swa": 162.5, "q4_1_all": 95.5},
+    "32768": {"f16_all": 513.5, "q8_global_f16_swa": 318.5, "q4_1_global_f16_swa": 227.5, "q4_1_all": 160.5},
+    "65536": {"f16_all": 929.5, "q8_global_f16_swa": 539.5, "q4_1_global_f16_swa": 357.5, "q4_1_all": 290.5},
+    "131072": {"f16_all": 1761.5, "q8_global_f16_swa": 981.5, "q4_1_global_f16_swa": 617.5, "q4_1_all": 550.5},
+    "262144": {"f16_all": 3425.5, "q8_global_f16_swa": 1865.5, "q4_1_global_f16_swa": 1137.5, "q4_1_all": 1070.5},
+    "524288": {"f16_all": 6753.5, "q8_global_f16_swa": 3633.5, "q4_1_global_f16_swa": 2177.5, "q4_1_all": 2110.5},
+    "1048576": {"f16_all": 13409.5, "q8_global_f16_swa": 7169.5, "q4_1_global_f16_swa": 4257.5, "q4_1_all": 4190.5}
+  },
+  "dflash2_compatible": true
+}

@@ -1,0 +1,182 @@
+{
+  "schema_version": "nine_hw_profile_v1",
+  "timestamp": "2026-12-21T08:31:03",
+  "build_cuda_archs": "86;89",
+  "cuda_driver_version": 13050,
+  "cuda_runtime_version": 13050,
+  "cpu": {
+    "brand": "Intel(R) Core(TM) Ultra 9 285K",
+    "logical_cores": 24,
+    "p_core_count": 8,
+    "e_core_count": 16,
+    "p_core_ids": [0, 1, 10, 11, 12, 13, 22, 23],
+    "e_core_ids": [2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 20, 21],
+    "p_core_mask_hex": "0xc03c03",
+    "numa_nodes": 1,
+    "total_ram_gib": 63.705,
+    "free_ram_gib": 45.232,
+    "isa": {"avx2": true, "fma": true, "f16c": true, "avx_vnni": true, "bmi2": true, "avx512f": false},
+    "mem_bw_all_cores_gbps": 62.31,
+    "mem_bw_p_cores_gbps": 63.30
+  },
+  "gpus": [
+    {
+      "index": 0,
+      "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+      "uuid": "GPU-00000000-0000-0000-0000-000000000000",
+      "compute_capability": "8.9",
+      "sm_count": 66,
+      "l2_cache_mib": 48.00,
+      "shared_mem_per_block_kib": 48.00,
+      "shared_mem_per_sm_kib": 100.00,
+      "pci_bus_id": "0:2:0",
+      "mem_bus_width_bits": 256,
+      "vram_total_mib": 16375,
+      "vram_free_mib": 15111,
+      "wddm_shared_sysmem_mib": 48849,
+      "tensor_cores": {"fp16": true, "bf16": true, "tf32": true, "int8": true, "fp8": true},
+      "bandwidth": {
+        "theoretical_gbps": 672.06,
+        "d2d_copy_gbps": 592.42,
+        "stream_kernel_gbps": 587.11,
+        "h2d_pageable_64mb_gbps": 11.50,
+        "d2h_pageable_64mb_gbps": 10.29,
+        "h2d_pinned": [
+          {"bytes": 16384, "gbps": 3.631, "latency_us": 4.51},
+          {"bytes": 65536, "gbps": 10.189, "latency_us": 6.43},
+          {"bytes": 262144, "gbps": 18.767, "latency_us": 13.97},
+          {"bytes": 1048576, "gbps": 23.158, "latency_us": 45.28},
+          {"bytes": 16777216, "gbps": 25.086, "latency_us": 668.78},
+          {"bytes": 67108864, "gbps": 25.201, "latency_us": 2662.94}
+        ],
+        "d2h_pinned": [
+          {"bytes": 16384, "gbps": 4.339, "latency_us": 3.78},
+          {"bytes": 65536, "gbps": 11.253, "latency_us": 5.82},
+          {"bytes": 262144, "gbps": 20.103, "latency_us": 13.04},
+          {"bytes": 1048576, "gbps": 24.255, "latency_us": 43.23},
+          {"bytes": 16777216, "gbps": 26.254, "latency_us": 639.04},
+          {"bytes": 67108864, "gbps": 26.356, "latency_us": 2546.26}
+        ]
+      },
+      "latency": {
+        "kernel_launch_us": 3.084,
+        "cuda_graph_launch_us": 0.592,
+        "cuda_graph_speedup": 5.21,
+        "cpu_gpu_sync_us": 30.800
+      },
+      "compute": {
+        "fp16_gemm_4096_tflops": 93.21,
+        "bf16_gemm_4096_tflops": 93.08,
+        "int8_gemm_4096_tops": 331.30,
+        "glimmer_ffn_fp16_tflops": 91.42,
+        "glimmer_ffn_int8_tops": 319.39,
+        "glimmer_ffn_q4k_gemv_gbps": 371.54,
+        "glimmer_ffn_q4k_gemv_us": 201.22,
+        "glimmer_ffn_q4g256_gemv_gbps": 359.87,
+        "glimmer_ffn_q4g256_gemv_us": 190.43
+      }
+    },
+    {
+      "index": 1,
+      "name": "NVIDIA GeForce RTX 3060",
+      "uuid": "GPU-00000000-0000-0000-0000-000000000001",
+      "compute_capability": "8.6",
+      "sm_count": 28,
+      "l2_cache_mib": 2.25,
+      "shared_mem_per_block_kib": 48.00,
+      "shared_mem_per_sm_kib": 100.00,
+      "pci_bus_id": "0:132:0",
+      "mem_bus_width_bits": 192,
+      "vram_total_mib": 12287,
+      "vram_free_mib": 11253,
+      "wddm_shared_sysmem_mib": 48849,
+      "tensor_cores": {"fp16": true, "bf16": true, "tf32": true, "int8": true, "fp8": false},
+      "bandwidth": {
+        "theoretical_gbps": 360.05,
+        "d2d_copy_gbps": 367.66,
+        "stream_kernel_gbps": 362.58,
+        "h2d_pageable_64mb_gbps": 5.14,
+        "d2h_pageable_64mb_gbps": 4.93,
+        "h2d_pinned": [
+          {"bytes": 16384, "gbps": 1.835, "latency_us": 8.93},
+          {"bytes": 65536, "gbps": 3.977, "latency_us": 16.48},
+          {"bytes": 262144, "gbps": 5.723, "latency_us": 45.81},
+          {"bytes": 1048576, "gbps": 6.391, "latency_us": 164.06},
+          {"bytes": 16777216, "gbps": 6.649, "latency_us": 2523.38},
+          {"bytes": 67108864, "gbps": 6.662, "latency_us": 10073.36}
+        ],
+        "d2h_pinned": [
+          {"bytes": 16384, "gbps": 2.090, "latency_us": 7.84},
+          {"bytes": 65536, "gbps": 4.104, "latency_us": 15.97},
+          {"bytes": 262144, "gbps": 5.785, "latency_us": 45.31},
+          {"bytes": 1048576, "gbps": 6.363, "latency_us": 164.80},
+          {"bytes": 16777216, "gbps": 6.589, "latency_us": 2546.24},
+          {"bytes": 67108864, "gbps": 6.600, "latency_us": 10167.31}
+        ]
+      },
+      "latency": {
+        "kernel_launch_us": 4.414,
+        "cuda_graph_launch_us": 0.668,
+        "cuda_graph_speedup": 6.60,
+        "cpu_gpu_sync_us": 35.200
+      },
+      "compute": {
+        "fp16_gemm_4096_tflops": 28.33,
+        "bf16_gemm_4096_tflops": 28.48,
+        "int8_gemm_4096_tops": 99.13,
+        "glimmer_ffn_fp16_tflops": 25.74,
+        "glimmer_ffn_int8_tops": 100.46,
+        "glimmer_ffn_q4k_gemv_gbps": 114.79,
+        "glimmer_ffn_q4k_gemv_us": 651.26,
+        "glimmer_ffn_q4g256_gemv_gbps": 111.91,
+        "glimmer_ffn_q4g256_gemv_us": 612.35
+      }
+    }
+  ],
+  "peer_links": [
+    {
+      "src": 0, "dst": 1,
+      "can_access_peer": false,
+      "p2p_enabled": false,
+      "recommended_transport": "pinned_host_staged",
+      "cuda_memcpy_peer": [
+        {"bytes": 16384, "gbps": 0.230, "latency_us": 71.30},
+        {"bytes": 32768, "gbps": 0.444, "latency_us": 73.75},
+        {"bytes": 262144, "gbps": 2.275, "latency_us": 115.25},
+        {"bytes": 1048576, "gbps": 3.940, "latency_us": 266.15},
+        {"bytes": 16777216, "gbps": 5.795, "latency_us": 2895.10},
+        {"bytes": 67108864, "gbps": 5.925, "latency_us": 11326.80}
+      ],
+      "pinned_host_staged": [
+        {"bytes": 16384, "gbps": 0.309, "latency_us": 52.95},
+        {"bytes": 32768, "gbps": 0.590, "latency_us": 55.50},
+        {"bytes": 262144, "gbps": 2.745, "latency_us": 95.50},
+        {"bytes": 1048576, "gbps": 3.877, "latency_us": 270.45},
+        {"bytes": 16777216, "gbps": 5.177, "latency_us": 3240.45},
+        {"bytes": 67108864, "gbps": 5.285, "latency_us": 12697.50}
+      ]
+    },
+    {
+      "src": 1, "dst": 0,
+      "can_access_peer": false,
+      "p2p_enabled": false,
+      "recommended_transport": "pinned_host_staged",
+      "cuda_memcpy_peer": [
+        {"bytes": 16384, "gbps": 0.128, "latency_us": 127.85},
+        {"bytes": 32768, "gbps": 0.251, "latency_us": 130.65},
+        {"bytes": 262144, "gbps": 1.514, "latency_us": 173.15},
+        {"bytes": 1048576, "gbps": 3.518, "latency_us": 298.05},
+        {"bytes": 16777216, "gbps": 5.690, "latency_us": 2948.70},
+        {"bytes": 67108864, "gbps": 5.850, "latency_us": 11471.25}
+      ],
+      "pinned_host_staged": [
+        {"bytes": 16384, "gbps": 0.165, "latency_us": 99.45},
+        {"bytes": 32768, "gbps": 0.318, "latency_us": 103.10},
+        {"bytes": 262144, "gbps": 1.849, "latency_us": 141.80},
+        {"bytes": 1048576, "gbps": 3.976, "latency_us": 263.75},
+        {"bytes": 16777216, "gbps": 5.105, "latency_us": 3286.45},
+        {"bytes": 67108864, "gbps": 5.200, "latency_us": 12904.35}
+      ]
+    }
+  ]
+}

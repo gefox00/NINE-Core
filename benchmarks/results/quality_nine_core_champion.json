@@ -1,0 +1,147 @@
+{
+  "base_url": "http://127.0.0.1:9191",
+  "passed": 9,
+  "total": 10,
+  "pass_rate": 0.9,
+  "checks": [
+    {
+      "name": "deterministic_math_primes",
+      "passed": true,
+      "exact_match": true,
+      "contains_129": true,
+      "latency_ms": 1815.8,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 174,
+        "prompt_ms": 446.304,
+        "prompt_per_token_ms": 2.564965517241379,
+        "prompt_per_second": 389.8687889868789,
+        "predicted_n": 173,
+        "predicted_ms": 1343.531,
+        "predicted_per_token_ms": 7.811226744186047,
+        "predicted_per_second": 128.02086442367164,
+        "draft_n": 176,
+        "draft_n_accepted": 150
+      },
+      "preview": "The first 10 primes are: 2, 3, 5, 7, 11, 13, 17, 19, 23, 29\n\n2 + 3 + 5 + 7 + 11 + 13 + 17 + 19 + 23 + 29 = **129**"
+    },
+    {
+      "name": "japanese_technical_qa",
+      "passed": true,
+      "latency_ms": 4414.3,
+      "timings": {
+        "cache_n": 145,
+        "prompt_n": 50,
+        "prompt_ms": 199.396,
+        "prompt_per_token_ms": 3.98792,
+        "prompt_per_second": 250.75728700676044,
+        "predicted_n": 220,
+        "predicted_ms": 4182.954,
+        "predicted_per_token_ms": 19.100246575342464,
+        "predicted_per_second": 52.35534505041174,
+        "draft_n": 591,
+        "draft_n_accepted": 143
+      },
+      "preview": "RTX 4070 Ti SUPERはメモリ帯域が672GB/sと、RTX 3060の360GB/sの約1.9倍速いです。LLMのDecode（文章を1文字ずつ生成する処理）は、毎回モデル全体の重みデータをメモリから読み出す必要があるため、帯域が大きい4070 Ti SUPERの方が1秒"
+    },
+    {
+      "name": "strict_json_generation",
+      "passed": true,
+      "latency_ms": 1075.6,
+      "timings": {
+        "cache_n": 145,
+        "prompt_n": 54,
+        "prompt_ms": 209.011,
+        "prompt_per_token_ms": 3.870574074074074,
+        "prompt_per_second": 258.3596078675285,
+        "predicted_n": 116,
+        "predicted_ms": 824.023,
+        "predicted_per_token_ms": 7.165417391304348,
+        "predicted_per_second": 139.55921133269337,
+        "draft_n": 112,
+        "draft_n_accepted": 101
+      },
+      "preview": "{\"engine\": \"NINE-Core\", \"gpus\": 2, \"vram_gb\": 28}"
+    },
+    {
+      "name": "python_codegen_exec",
+      "passed": true,
+      "latency_ms": 1096.7,
+      "timings": {
+        "cache_n": 145,
+        "prompt_n": 55,
+        "prompt_ms": 197.55,
+        "prompt_per_token_ms": 3.5918181818181822,
+        "prompt_per_second": 278.41052898000504,
+        "predicted_n": 101,
+        "predicted_ms": 859.7,
+        "predicted_per_token_ms": 8.597000000000001,
+        "predicted_per_second": 116.31964638827496,
+        "draft_n": 128,
+        "draft_n_accepted": 84
+      },
+      "preview": "def fib(n: int) -> int:\n    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a"
+    },
+    {
+      "name": "cpp20_codegen",
+      "passed": true,
+      "latency_ms": 2342.4,
+      "preview": "float dot_product(std::span<const float> a, std::span<const float> b) {\n    float sum = 0.0f;\n    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) sum += a[i] * b[i];\n   "
+    },
+    {
+      "name": "openscad_codegen",
+      "passed": true,
+      "latency_ms": 1173.1,
+      "preview": "width = 40;\ndepth = 20;\nthickness = 4;\nhole_d = 3.4;\n\ndifference() {\n    cube([width, depth, thickness], center = true);\n    cylinder(h = thickness + 2, d = hole_d, center = true);"
+    },
+    {
+      "name": "powershell_codegen",
+      "passed": false,
+      "latency_ms": 2756.1,
+      "preview": "```powershell\nGet-ChildItem -Path 'D:\\AI\\LLM' -Recurse -File -Filter '*.gguf"
+    },
+    {
+      "name": "openai_tool_calling",
+      "passed": true,
+      "latency_ms": 1610.5,
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_gpu_telemetry",
+            "arguments": "{\"gpu_index\":1}"
+          },
+          "id": "LtXQp7OGybYr68ZW4qfdbDpkzEHa4aQV"
+        }
+      ],
+      "preview": "Checking GPU 1 telemetry now."
+    },
+    {
+      "name": "agentic_workflow_json",
+      "passed": true,
+      "latency_ms": 2854.8,
+      "preview": "[{\"step\": 1, \"action\": \"Profile with nsys/ncu and vLLM/TensorRT-LLM metrics to identify GPU utilization, KV-cache, and bottleneck kernels\"}, {\"step\": 2, \"action\": \"Tune tensor/pipe"
+    },
+    {
+      "name": "multi_needle_haystack_16000chars",
+      "passed": true,
+      "found_alpha": true,
+      "found_beta": true,
+      "latency_ms": 5689.8,
+      "timings": {
+        "cache_n": 145,
+        "prompt_n": 3256,
+        "prompt_ms": 4021.331,
+        "prompt_per_token_ms": 1.2350525184275185,
+        "prompt_per_second": 809.682167421682,
+        "predicted_n": 120,
+        "predicted_ms": 1631.586,
+        "predicted_per_token_ms": 13.710806722689076,
+        "predicted_per_second": 72.93516860281959,
+        "draft_n": 221,
+        "draft_n_accepted": 90
+      },
+      "preview": "Read log extract BOTH exact keys ALPHA and BETA.\n\nWe see:\n\nCRITICAL SECRET ACCESS KEY ALPHA: COBALT-7492-ORION.\nCRITICAL SECRET ACCESS KEY BETA: TITAN-3819-VEGA.\n\nProbably need output? This is likely "
+    }
+  ]
+}

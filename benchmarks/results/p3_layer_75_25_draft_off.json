@@ -1,0 +1,150 @@
+{
+  "label": "p3_layer_75_25_draft_off",
+  "timestamp": "2026-12-21T09:01:24",
+  "server_exe": "<NINE_CORE_ROOT>\\build-upstream\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "8192",
+    "-sm",
+    "layer",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "75,25"
+  ],
+  "runs": 3,
+  "decode_tokens": 256,
+  "cache_prompt": false,
+  "cases": [
+    {
+      "target_prompt_tokens": 1024,
+      "actual_prompt_tokens_avg": 1684,
+      "decode_tokens": 256,
+      "prefill_tps": {
+        "avg": 1529.82,
+        "median": 1527.44,
+        "min": 1522.43,
+        "max": 1539.59,
+        "stdev": 8.824,
+        "p95": 1539.59
+      },
+      "decode_tps": {
+        "avg": 29.093,
+        "median": 29.11,
+        "min": 29.03,
+        "max": 29.14,
+        "stdev": 0.057,
+        "p95": 29.14
+      },
+      "ttft_ms": {
+        "avg": 1172.657,
+        "median": 1179.59,
+        "min": 1151.23,
+        "max": 1187.15,
+        "stdev": 18.937,
+        "p95": 1187.15
+      },
+      "total_latency_ms": {
+        "avg": 9899.383,
+        "median": 9902.88,
+        "min": 9864.72,
+        "max": 9930.55,
+        "stdev": 33.054,
+        "p95": 9930.55
+      },
+      "energy_j_per_decode_token": 8.669,
+      "telemetry": {
+        "sample_count": 121,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 11944.0,
+            "min_vram_free_mib": 4118.0,
+            "avg_power_w": 173.31,
+            "peak_power_w": 194.01,
+            "peak_temp_c": 62.8,
+            "avg_clock_gr_mhz": 2880.0,
+            "avg_util_pct": 61.5
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 4242.0,
+            "min_vram_free_mib": 7872.0,
+            "avg_power_w": 78.9,
+            "peak_power_w": 101.9,
+            "peak_temp_c": 62.0,
+            "avg_clock_gr_mhz": 1722.9,
+            "avg_util_pct": 36.8
+          }
+        ],
+        "total_avg_gpu_power_w": 252.21
+      },
+      "trials": [
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 1093.8,
+          "prompt_tps": 1539.59,
+          "predicted_n": 256,
+          "predicted_ms": 8749.41,
+          "decode_tps": 29.14,
+          "ttft_ms": 1151.23,
+          "total_ms": 9864.72,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術分析サマリー：異種GPU推論パイプライン\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n- 層数：52層 / 隠れ次元：6656 / FFN：19968\n- GQA：32:2（クエリ32 / KV 2） "
+        },
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 1102.5,
+          "prompt_tps": 1527.44,
+          "predicted_n": 256,
+          "predicted_ms": 8758.62,
+          "decode_tps": 29.11,
+          "ttft_ms": 1179.59,
+          "total_ms": 9902.88,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術分析サマリー: Heterogeneous GPU 推論パイプライン\n\n**対象モデル:** Meta Muse Glimmer 1.5 30B\n**構成:** 52層 / hidden 6656 / FFN 19968 / GQA "
+        },
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 1106.12,
+          "prompt_tps": 1522.43,
+          "predicted_n": 256,
+          "predicted_ms": 8782.86,
+          "decode_tps": 29.03,
+          "ttft_ms": 1187.15,
+          "total_ms": 9930.55,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術サマリー：異種GPU推論パイプライン解析\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n**構成：** 52層 / hidden 6656 / FFN 19968 / GQA 32:2 / SWA 204"
+        }
+      ]
+    }
+  ],
+  "model_load_s": 7.18
+}

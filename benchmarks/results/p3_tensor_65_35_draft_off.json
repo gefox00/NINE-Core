@@ -1,0 +1,150 @@
+{
+  "label": "p3_tensor_65_35_draft_off",
+  "timestamp": "2026-12-21T09:02:05",
+  "server_exe": "<NINE_CORE_ROOT>\\build-upstream\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "8192",
+    "-sm",
+    "tensor",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "65,35"
+  ],
+  "runs": 3,
+  "decode_tokens": 256,
+  "cache_prompt": false,
+  "cases": [
+    {
+      "target_prompt_tokens": 1024,
+      "actual_prompt_tokens_avg": 1684,
+      "decode_tokens": 256,
+      "prefill_tps": {
+        "avg": 887.66,
+        "median": 886.4,
+        "min": 885.52,
+        "max": 891.06,
+        "stdev": 2.977,
+        "p95": 891.06
+      },
+      "decode_tps": {
+        "avg": 34.48,
+        "median": 34.6,
+        "min": 33.83,
+        "max": 35.01,
+        "stdev": 0.599,
+        "p95": 35.01
+      },
+      "ttft_ms": {
+        "avg": 1999.477,
+        "median": 1998.83,
+        "min": 1966.44,
+        "max": 2033.16,
+        "stdev": 33.365,
+        "p95": 2033.16
+      },
+      "total_latency_ms": {
+        "avg": 9351.52,
+        "median": 9330.6,
+        "min": 9259.45,
+        "max": 9464.51,
+        "stdev": 104.118,
+        "p95": 9464.51
+      },
+      "energy_j_per_decode_token": 8.845,
+      "telemetry": {
+        "sample_count": 111,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 11175.0,
+            "min_vram_free_mib": 4887.0,
+            "avg_power_w": 180.73,
+            "peak_power_w": 202.44,
+            "peak_temp_c": 60.9,
+            "avg_clock_gr_mhz": 2910.5,
+            "avg_util_pct": 77.1
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 5198.0,
+            "min_vram_free_mib": 6916.0,
+            "avg_power_w": 124.25,
+            "peak_power_w": 127.74,
+            "peak_temp_c": 67.8,
+            "avg_clock_gr_mhz": 2019.3,
+            "avg_util_pct": 83.0
+          }
+        ],
+        "total_avg_gpu_power_w": 304.98
+      },
+      "trials": [
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 1899.83,
+          "prompt_tps": 886.4,
+          "predicted_n": 256,
+          "predicted_ms": 7536.97,
+          "decode_tps": 33.83,
+          "ttft_ms": 1966.44,
+          "total_ms": 9464.51,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術分析サマリー：異種GPU推論パイプライン\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n**構成：** 52層 / hidden 6656 / FFN 19968 / GQA 32:2 / SWA 204"
+        },
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 1901.7,
+          "prompt_tps": 885.52,
+          "predicted_n": 256,
+          "predicted_ms": 7284.62,
+          "decode_tps": 35.01,
+          "ttft_ms": 2033.16,
+          "total_ms": 9259.45,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術分析サマリー：異種GPU推論パイプライン\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n- 層数：52層 / 隠れ次元：6656 / FFN：19968\n- GQA：32:2（クエリ32 / KV 2） "
+        },
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 1889.87,
+          "prompt_tps": 891.06,
+          "predicted_n": 256,
+          "predicted_ms": 7369.01,
+          "decode_tps": 34.6,
+          "ttft_ms": 1998.83,
+          "total_ms": 9330.6,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術サマリー：異種GPU推論パイプライン解析\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n- 層数：52層 / 隠れ次元：6656 / FFN：19968\n- GQA：32:2（クエリ32 / KV 2） "
+        }
+      ]
+    }
+  ],
+  "model_load_s": 7.67
+}

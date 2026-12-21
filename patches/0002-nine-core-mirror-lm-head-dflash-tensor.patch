@@ -1,0 +1,35 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index fe3cb00..ea38c05 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -736,7 +736,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+ 
+         // output
+         if (std::regex_match(tensor_name, pattern_output_weight)) {
+-            if (is_dsv4) {
++            static const bool nine_mirror_lm_head = []() {
++                const char * v = std::getenv("NINE_CORE_MIRROR_LM_HEAD");
++                return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
++            }();
++            if (is_dsv4 || nine_mirror_lm_head) {
+                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+             }
+             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+@@ -3124,6 +3128,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+             /* no_alloc          */ params.no_alloc,
+             /* attn_type_k       */ params.type_k,
+             /* attn_type_v       */ params.type_v,
++            /* attn_type_k_swa   */ params.type_k_swa,
++            /* attn_type_v_swa   */ params.type_v_swa,
+             /* attn_v_trans      */ !cparams.flash_attn,
+             /* attn_swa_full     */ params.swa_full,
+             /* attn_kv_size      */ cparams.n_ctx_seq,
+@@ -3209,6 +3215,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
+                 params.no_alloc,
+                 params.type_k,
+                 params.type_v,
++                params.type_k_swa,
++                params.type_v_swa,
+                 !cparams.flash_attn,
+                 cparams.offload_kqv,
+                 params.swa_full,

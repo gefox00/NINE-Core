@@ -1,0 +1,64 @@
+{
+  "schema_version": "nine_model_analysis_v1",
+  "model_path": "models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+  "gguf_version": 3,
+  "architecture": "dflash",
+  "model_class": "Dense",
+  "name": "Muse Glimmer 1.5 30B DFlash2 drafter (INT4, Q4_K)",
+  "license": "",
+  "total_params": 2772159744,
+  "total_weight_bytes": 1870902272,
+  "total_weight_gib": 1.7424,
+  "hparams": {
+    "n_layers": 5,
+    "n_swa_layers": 5,
+    "n_global_layers": 0,
+    "sliding_window": 2048,
+    "n_embd": 6656,
+    "n_ff": 19968,
+    "n_head": 32,
+    "n_kv_head": 8,
+    "gqa_ratio": 4,
+    "head_dim": 128,
+    "vocab_size": 0,
+    "context_length": 1048576,
+    "rope_freq_base": 500000.0,
+    "n_experts": 0,
+    "n_active_experts": 0
+  },
+  "q4k_uniform_g256_audit": {
+    "full_scan": true,
+    "tensors_checked": 36,
+    "tensors_uniform": 36,
+    "blocks_checked": 9984000,
+    "blocks_uniform": 9984000,
+    "is_lossless_g256_eligible": true,
+    "repack_savings_mib": 114.26,
+    "repacked_total_gib": 1.6308
+  },
+  "weight_distribution_mib": {
+    "attn": {"mib": 288.95, "pct": 16.19},
+    "ffn": {"mib": 1175.59, "pct": 65.89},
+    "norm": {"mib": 0.31, "pct": 0.02},
+    "other": {"mib": 319.39, "pct": 17.90}
+  },
+  "quant_types": {
+    "BF16": {"tensors": 13, "mib": 411.81},
+    "F32": {"tensors": 32, "mib": 1.33},
+    "Q4_K": {"tensors": 36, "mib": 1371.09}
+  },
+  "per_layer_avg_mib": 292.906,
+  "embed_mib": 0.000,
+  "lm_head_mib": 0.000,
+  "kv_cache_estimates_mib": {
+    "8192": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "16384": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "32768": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "65536": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "131072": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "262144": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "524288": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6},
+    "1048576": {"f16_all": 50.0, "q8_global_f16_swa": 50.0, "q4_1_global_f16_swa": 50.0, "q4_1_all": 15.6}
+  },
+  "dflash2_compatible": false
+}

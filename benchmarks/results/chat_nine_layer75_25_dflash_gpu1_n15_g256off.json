@@ -1,0 +1,181 @@
+{
+  "label": "nine_layer75_25_dflash_gpu1_n15_g256off",
+  "timestamp": "2026-12-21T09:33:53",
+  "engine": "patched",
+  "env_vars": {
+    "NINE_CORE_G256": "0"
+  },
+  "server_args": [
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "9198",
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "8192",
+    "-sm",
+    "layer",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "--jinja",
+    "-ts",
+    "75,25",
+    "--model-draft",
+    "<NINE_CORE_ROOT>\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "--spec-type",
+    "draft-dflash",
+    "--spec-draft-n-max",
+    "15",
+    "-ngld",
+    "999",
+    "-devd",
+    "CUDA1"
+  ],
+  "model_load_s": 8.66,
+  "decode_tps": {
+    "avg": 61.438,
+    "median": 52.44,
+    "min": 44.78,
+    "max": 99.81,
+    "stdev": 22.321,
+    "p95": 99.81
+  },
+  "ttft_ms": {
+    "avg": 436.554,
+    "median": 473.04,
+    "min": 332.82,
+    "max": 482.38,
+    "stdev": 63.467,
+    "p95": 482.38
+  },
+  "total_latency_ms": {
+    "avg": 4861.202,
+    "median": 5139.42,
+    "min": 2947.6,
+    "max": 6096.22,
+    "stdev": 1213.237,
+    "p95": 6096.22
+  },
+  "draft_acceptance_rate": {
+    "avg": 0.22,
+    "median": 0.153,
+    "min": 0.131,
+    "max": 0.437,
+    "stdev": 0.127,
+    "p95": 0.437
+  },
+  "energy_j_per_decode_token": 3.47,
+  "telemetry": {
+    "sample_count": 99,
+    "gpus": [
+      {
+        "index": 0,
+        "peak_vram_used_mib": 12024.0,
+        "min_vram_free_mib": 4038.0,
+        "avg_power_w": 133.49,
+        "peak_power_w": 146.8,
+        "peak_temp_c": 53.8,
+        "avg_clock_gr_mhz": 2923.6,
+        "avg_util_pct": 59.8
+      },
+      {
+        "index": 1,
+        "peak_vram_used_mib": 7048.0,
+        "min_vram_free_mib": 5066.0,
+        "avg_power_w": 79.72,
+        "peak_power_w": 106.94,
+        "peak_temp_c": 63.8,
+        "avg_clock_gr_mhz": 1818.3,
+        "avg_util_pct": 38.3
+      }
+    ],
+    "total_avg_gpu_power_w": 213.21
+  },
+  "trials": [
+    {
+      "prompt_n": 237,
+      "prompt_tps": 611.98,
+      "predicted_n": 256,
+      "decode_tps": 44.78,
+      "ttft_ms": 482.38,
+      "total_ms": 6096.22,
+      "draft_n": 1167,
+      "draft_n_accepted": 174,
+      "draft_acceptance_rate": 0.1491,
+      "preview": "RTX 4070 Ti SUPER (16GB, 672 GB/s) and RTX 3060 (12GB, 360 GB/s, PCIe Gen4 x4) asymmetric multi-GPU config for 30B LLM fast inference design",
+      "task": "ja_tech"
+    },
+    {
+      "prompt_n": 210,
+      "prompt_tps": 571.35,
+      "predicted_n": 256,
+      "decode_tps": 99.81,
+      "ttft_ms": 476.34,
+      "total_ms": 2947.6,
+      "draft_n": 503,
+      "draft_n_accepted": 220,
+      "draft_acceptance_rate": 0.4374,
+      "preview": "Implement clean Python LRU cache class with TTL expiration using OrderedDict and time.monotonic, including get, put, prune_expired, plus bri",
+      "task": "python_code"
+    },
+    {
+      "prompt_n": 206,
+      "prompt_tps": 563.84,
+      "predicted_n": 256,
+      "decode_tps": 61.45,
+      "ttft_ms": 473.04,
+      "total_ms": 4540.29,
+      "draft_n": 855,
+      "draft_n_accepted": 197,
+      "draft_acceptance_rate": 0.2304,
+      "preview": "Write concise C++20 thread-safe ring buffer template template<typename T, size_t N> class SpscRingBuffer using std::atomic acquire/release, ",
+      "task": "cpp_cuda"
+    },
+    {
+      "prompt_n": 193,
+      "prompt_tps": 599.73,
+      "predicted_n": 256,
+      "decode_tps": 48.71,
+      "ttft_ms": 418.19,
+      "total_ms": 5582.48,
+      "draft_n": 1156,
+      "draft_n_accepted": 177,
+      "draft_acceptance_rate": 0.1531,
+      "preview": "Compare SWA combined with periodic Global Attention layers against standard full attention for 128K-1M token contexts in terms of KV cache m",
+      "task": "en_analysis"
+    },
+    {
+      "prompt_n": 209,
+      "prompt_tps": 828.09,
+      "predicted_n": 256,
+      "decode_tps": 52.44,
+      "ttft_ms": 332.82,
+      "total_ms": 5139.42,
+      "draft_n": 1268,
+      "draft_n_accepted": 166,
+      "draft_acceptance_rate": 0.1309,
+      "preview": "Need output JSON array, each step has step, phase, objective, metric keys. Japanese. 5 steps from bottleneck investigation to CUDA kernel op",
+      "task": "ja_agentic_json"
+    }
+  ]
+}

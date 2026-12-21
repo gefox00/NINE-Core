@@ -1,0 +1,221 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 24d8518..f1408ef 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -11,6 +11,7 @@
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
++#include "nine_q4g256.cuh"
+ #include "moe-weighted-reduction.cuh"
+ #include "norm.cuh"
+ #include "rope.cuh"
+@@ -286,6 +287,9 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
+             ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
+     };
+     const int device = ggml_cuda_get_device();
++    if (nine_g256_has(up->src[0]->data) || nine_g256_has(gate->src[0]->data)) {
++        return false;
++    }
+     if (!ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) || bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0])) {
+         return false;
+     }
+@@ -2397,7 +2401,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 break;
+             }
+ 
+-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
++            const bool nine_g256_swiglu_ok =
++                op == GGML_OP_MUL_MAT &&
++                ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
++                up->ne[1] >= 1 && up->ne[1] <= 16 &&
++                up->ne[2] == 1 && up->ne[3] == 1 &&
++                src1->ne[2] == 1 && src1->ne[3] == 1 &&
++                (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
++                (glu->type  == GGML_TYPE_F32 || glu->type  == GGML_TYPE_BF16) &&
++                ggml_get_src_scale(up, 0) == nullptr && ggml_get_src_scale(gate, 0) == nullptr &&
++                nine_g256_has(src0->data) && nine_g256_has(gate->src[0]->data);
++
++            if (nine_g256_swiglu_ok || ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+                 ggml_cuda_mm_fusion_args_host fusion_data{};
+                 fusion_data.gate       = gate->src[0];
+                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e57a2c3..8846317 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -69,6 +69,7 @@
+ #include "ggml-cuda/cumsum.cuh"
+ #include "ggml-cuda/fill.cuh"
+ #include "ggml-cuda/lightning-indexer.cuh"
++#include "ggml-cuda/nine_q4g256.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
+ #include "ggml.h"
+ 
+@@ -1144,6 +1145,7 @@ struct ggml_backend_cuda_buffer_context {
+ 
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
++    nine_g256_unregister_range(ctx->dev_ptr, ggml_backend_buffer_get_size(buffer));
+     delete ctx;
+ }
+ 
+@@ -1190,6 +1192,9 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    if (nine_g256_try_upload_q4k(ctx->device, tensor, data, offset, size, cudaStreamPerThread)) {
++        return;
++    }
+ #ifdef GGML_USE_HIP
+     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+             ctx->memcpy_host_to_device_staged(
+@@ -1215,6 +1220,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
++    if (nine_g256_try_upload_q4k_2d(ctx->device, tensor, data, offset, size, n_copies, stride_tensor, stride_data, cudaStreamPerThread)) {
++        return;
++    }
+ #ifdef GGML_USE_HIP
+     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
+             ctx->memcpy_host_to_device_staged(
+@@ -1243,6 +1251,25 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+ 
+     ggml_cuda_set_device(ctx->device);
+ 
++    if (nine_g256_enabled()) {
++        for (size_t i = 0; i < n_tensors; i++) {
++            if (sizes[i] == 0) {
++                continue;
++            }
++            if (nine_g256_try_upload_q4k(ctx->device, tensors[i], data[i], offsets[i], sizes[i], cudaStreamPerThread)) {
++                continue;
++            }
++            CUDA_CHECK(cudaMemcpyAsync(
++                (char *) tensors[i]->data + offsets[i],
++                data[i],
++                sizes[i],
++                cudaMemcpyHostToDevice,
++                cudaStreamPerThread));
++        }
++        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++        return;
++    }
++
+     if (!ggml_cuda_pinned_memory_disabled() &&
+             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+         return;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index ab73945..7ac92d2 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -9,6 +9,7 @@
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
++#include "nine_q4g256.cuh"
+ 
+ #include <cctype>
+ #include <cstring>
+@@ -139,9 +140,22 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+         src0_alloc.alloc(ggml_nelements(src0));
+ 
+         if (ggml_is_contiguously_allocated(src0)) {
+-            const auto convert_func = traits::convert(src0->type);
+-            GGML_ASSERT(convert_func != nullptr);
+-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
++            nine_g256_entry g256_e0{};
++            if (src0->type == GGML_TYPE_Q4_K && nine_g256_lookup(src0->data, g256_e0)) {
++                if constexpr (compute_type == GGML_TYPE_F32) {
++                    nine_g256_dequant_f32(src0->data, g256_e0.dm_offset_bytes, (float *) src0_alloc.get(), ggml_nelements(src0), main_stream);
++                } else if constexpr (compute_type == GGML_TYPE_F16) {
++                    nine_g256_dequant_f16(src0->data, g256_e0.dm_offset_bytes, (half *) src0_alloc.get(), ggml_nelements(src0), main_stream);
++                } else if constexpr (compute_type == GGML_TYPE_BF16) {
++                    nine_g256_dequant_bf16(src0->data, g256_e0.dm_offset_bytes, (nv_bfloat16 *) src0_alloc.get(), ggml_nelements(src0), main_stream);
++                } else {
++                    GGML_ABORT("unsupported compute_type for nine_g256");
++                }
++            } else {
++                const auto convert_func = traits::convert(src0->type);
++                GGML_ASSERT(convert_func != nullptr);
++                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
++            }
+             const size_t src0_bs = ggml_blck_size(src0->type);
+             s01 *= src0_bs;
+             s02 *= src0_bs;
+@@ -460,6 +474,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+     }
+ 
++    if (src0->type == GGML_TYPE_Q4_K && nine_g256_has(src0->data)) {
++        if (ne11 >= 1 && ne11 <= 16 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && !scale_fold) {
++            ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, nullptr);
++            return false;
++        }
++        return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
++    }
++
+     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index b2b1c9b..e62e158 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -8,6 +8,7 @@
+ #include "convert.cuh"
+ #include "quantize.cuh"
+ #include "fusion.cuh"
++#include "nine_q4g256.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+ 
+@@ -1655,7 +1656,7 @@ void ggml_cuda_mul_mat_vec_q(
+     if (fusion) {
+         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+-        GGML_ASSERT(  ids || dst->ne[1] == 1);
++        GGML_ASSERT(  ids || dst->ne[1] == 1 || (nine_g256_has(src0->data) && dst->ne[1] <= 16));
+         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+         // non-negligible for some models such as gpt-oss-20b
+         GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+@@ -1758,6 +1759,38 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    if (src0->type == GGML_TYPE_Q4_K && ids == nullptr &&
++            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++            ncols_dst >= 1 && ncols_dst <= 16 &&
++            s01 == ne00 / QK_K &&
++            (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) &&
++            fusion_local.x_bias == nullptr && fusion_local.gate_bias == nullptr &&
++            fusion_local.x_scale == nullptr && fusion_local.gate_scale == nullptr &&
++            fusion_local.shared_up == nullptr && fusion_local.shared_gate == nullptr) {
++        nine_g256_entry e0{};
++        if (nine_g256_lookup(src0->data, e0)) {
++            const bool dst_is_bf16 = (dst->type == GGML_TYPE_BF16);
++            if (fusion_local.gate == nullptr) {
++                if (nine_g256_launch_mmvq(
++                        src0->data, e0.dm_offset_bytes, src1_q8_1_d, dst_d, dst_is_bf16,
++                        ne01, ne00 / QK_K, ncols_dst, stride_col_y, stride_col_dst, stream)) {
++                    return;
++                }
++            } else if (fusion_local.glu_op == GGML_GLU_OP_SWIGLU) {
++                nine_g256_entry eg{};
++                if (nine_g256_lookup(fusion_local.gate, eg)) {
++                    if (nine_g256_launch_fused_swiglu(
++                            fusion_local.gate, eg.dm_offset_bytes,
++                            src0->data, e0.dm_offset_bytes,
++                            src1_q8_1_d, dst_d, dst_is_bf16,
++                            ne01, ne00 / QK_K, ncols_dst, stride_col_y, stride_col_dst, stream)) {
++                        return;
++                    }
++                }
++            }
++        }
++    }
++
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
+         ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,

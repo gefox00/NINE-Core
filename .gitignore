@@ -1,0 +1,53 @@
+# Build artifacts
+build/
+build-*/
+out/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.cubin
+*.ptx
+*.fatbin
+
+# Python / venv
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Large model weights & profiling captures (never commit)
+models/*.gguf
+models/*.safetensors
+models/*.pte
+models/*.bin
+*.nsys-rep
+*.sqlite
+*.db
+*.db-*
+*.ncu-rep
+*.qdrep
+
+# Upstream clone (reproducible from pinned commit + patches/)
+third_party/llama.cpp/
+benchmarks/ppl_corpus.txt
+
+# Runtime outputs & logs
+logs/
+*.log
+benchmarks/results/raw/
+profiles/*.tmp
+profiles/active_plan.json
+
+# IDE
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json

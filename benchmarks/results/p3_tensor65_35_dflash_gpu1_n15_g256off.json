@@ -1,0 +1,172 @@
+{
+  "label": "p3_tensor65_35_dflash_gpu1_n15_g256off",
+  "timestamp": "2026-12-21T09:26:35",
+  "server_exe": "<NINE_CORE_ROOT>\\build-patched\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "8192",
+    "-sm",
+    "tensor",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "65,35",
+    "--model-draft",
+    "<NINE_CORE_ROOT>\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "--spec-type",
+    "draft-dflash",
+    "--spec-draft-n-max",
+    "15",
+    "-ngld",
+    "999",
+    "-devd",
+    "CUDA1"
+  ],
+  "env_vars": {
+    "NINE_CORE_MIRROR_LM_HEAD": "1",
+    "NINE_CORE_G256": "0"
+  },
+  "runs": 3,
+  "decode_tokens": 256,
+  "cache_prompt": false,
+  "cases": [
+    {
+      "target_prompt_tokens": 1024,
+      "actual_prompt_tokens_avg": 1684,
+      "decode_tokens": 256,
+      "prefill_tps": {
+        "avg": 797.877,
+        "median": 806.88,
+        "min": 779.31,
+        "max": 807.44,
+        "stdev": 16.082,
+        "p95": 807.44
+      },
+      "decode_tps": {
+        "avg": 47.763,
+        "median": 50.05,
+        "min": 41.14,
+        "max": 52.1,
+        "stdev": 5.827,
+        "p95": 52.1
+      },
+      "ttft_ms": {
+        "avg": 2253.033,
+        "median": 2248.58,
+        "min": 2248.53,
+        "max": 2261.99,
+        "stdev": 7.757,
+        "p95": 2261.99
+      },
+      "total_latency_ms": {
+        "avg": 7573.637,
+        "median": 7286.18,
+        "min": 7065.75,
+        "max": 8368.98,
+        "stdev": 697.55,
+        "p95": 8368.98
+      },
+      "energy_j_per_decode_token": 5.308,
+      "telemetry": {
+        "sample_count": 93,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 11705.0,
+            "min_vram_free_mib": 4357.0,
+            "avg_power_w": 135.29,
+            "peak_power_w": 144.6,
+            "peak_temp_c": 56.5,
+            "avg_clock_gr_mhz": 2925.0,
+            "avg_util_pct": 54.9
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 8520.0,
+            "min_vram_free_mib": 3594.0,
+            "avg_power_w": 118.25,
+            "peak_power_w": 124.98,
+            "peak_temp_c": 69.3,
+            "avg_clock_gr_mhz": 2044.2,
+            "avg_util_pct": 74.3
+          }
+        ],
+        "total_avg_gpu_power_w": 253.53
+      },
+      "trials": [
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 2160.88,
+          "prompt_tps": 779.31,
+          "predicted_n": 256,
+          "predicted_ms": 5095.21,
+          "decode_tps": 50.05,
+          "ttft_ms": 2261.99,
+          "total_ms": 7286.18,
+          "draft_n": 1156,
+          "draft_n_accepted": 174,
+          "draft_acceptance_rate": 0.1505,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術分析サマリー：異種GPU推論パイプライン\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n**構成：** 52層 / hidden 6656 / FFN 19968 / GQA 32:2 / SWA 204"
+        },
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 2085.59,
+          "prompt_tps": 807.44,
+          "predicted_n": 256,
+          "predicted_ms": 6197.69,
+          "decode_tps": 41.14,
+          "ttft_ms": 2248.53,
+          "total_ms": 8368.98,
+          "draft_n": 1386,
+          "draft_n_accepted": 157,
+          "draft_acceptance_rate": 0.1133,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術分析サマリー：異種GPU推論パイプライン\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n**構成：** 52層 / hidden 6656 / FFN 19968 / GQA 32:2 / SWA 204"
+        },
+        {
+          "prompt_n": 1684,
+          "prompt_ms": 2087.06,
+          "prompt_tps": 806.88,
+          "predicted_n": 256,
+          "predicted_ms": 4894.07,
+          "decode_tps": 52.1,
+          "ttft_ms": 2248.58,
+          "total_ms": 7065.75,
+          "draft_n": 1069,
+          "draft_n_accepted": 177,
+          "draft_acceptance_rate": 0.1656,
+          "output_preview": "<|start|>assistant to=user<|message|>### 技術サマリー：異種GPU推論パイプライン解析\n\n**対象モデル：** Meta Muse Glimmer 1.5 30B\n- 層数：52層 / 隠れ次元：6656 / FFN：19968\n- GQA：32:2（クエリ32 / KV 2） "
+        }
+      ],
+      "draft_acceptance_rate": {
+        "avg": 0.143,
+        "median": 0.15,
+        "min": 0.113,
+        "max": 0.166,
+        "stdev": 0.027,
+        "p95": 0.166
+      }
+    }
+  ],
+  "model_load_s": 9.2
+}

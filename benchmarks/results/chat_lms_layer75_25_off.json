@@ -1,0 +1,162 @@
+{
+  "label": "lms_layer75_25_off",
+  "timestamp": "2026-12-21T09:31:51",
+  "engine": "lmstudio",
+  "env_vars": {},
+  "server_args": [
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "9198",
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "8192",
+    "-sm",
+    "layer",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "f16",
+    "-ctv",
+    "f16",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "--jinja",
+    "-ts",
+    "75,25"
+  ],
+  "model_load_s": 7.18,
+  "decode_tps": {
+    "avg": 26.148,
+    "median": 26.82,
+    "min": 23.12,
+    "max": 27.35,
+    "stdev": 1.741,
+    "p95": 27.35
+  },
+  "ttft_ms": {
+    "avg": 437.768,
+    "median": 438.35,
+    "min": 410.69,
+    "max": 460.01,
+    "stdev": 17.769,
+    "p95": 460.01
+  },
+  "total_latency_ms": {
+    "avg": 10112.318,
+    "median": 9838.07,
+    "min": 9631.54,
+    "max": 11347.94,
+    "stdev": 705.958,
+    "p95": 11347.94
+  },
+  "draft_acceptance_rate": null,
+  "energy_j_per_decode_token": 8.736,
+  "telemetry": {
+    "sample_count": 206,
+    "gpus": [
+      {
+        "index": 0,
+        "peak_vram_used_mib": 12006.0,
+        "min_vram_free_mib": 4056.0,
+        "avg_power_w": 162.84,
+        "peak_power_w": 172.69,
+        "peak_temp_c": 55.7,
+        "avg_clock_gr_mhz": 2911.1,
+        "avg_util_pct": 64.4
+      },
+      {
+        "index": 1,
+        "peak_vram_used_mib": 4234.0,
+        "min_vram_free_mib": 7880.0,
+        "avg_power_w": 65.6,
+        "peak_power_w": 97.29,
+        "peak_temp_c": 54.8,
+        "avg_clock_gr_mhz": 1575.7,
+        "avg_util_pct": 34.2
+      }
+    ],
+    "total_avg_gpu_power_w": 228.44
+  },
+  "trials": [
+    {
+      "prompt_n": 237,
+      "prompt_tps": 810.82,
+      "predicted_n": 256,
+      "decode_tps": 27.35,
+      "ttft_ms": 410.69,
+      "total_ms": 9631.54,
+      "draft_n": 0,
+      "draft_n_accepted": 0,
+      "draft_acceptance_rate": null,
+      "preview": "RTX 4070 Ti SUPER (16GB, 672 GB/s) and RTX 3060 (12GB, 360 GB/s, PCIe Gen4 x4) asymmetric multi-GPU config for 30B LLM fast inference design",
+      "task": "ja_tech"
+    },
+    {
+      "prompt_n": 210,
+      "prompt_tps": 704.13,
+      "predicted_n": 256,
+      "decode_tps": 26.28,
+      "ttft_ms": 443.48,
+      "total_ms": 10021.85,
+      "draft_n": 0,
+      "draft_n_accepted": 0,
+      "draft_acceptance_rate": null,
+      "preview": "Implement clean Python LRU cache class with TTL expiration using OrderedDict and time.monotonic, including get, put, prune_expired, plus bri",
+      "task": "python_code"
+    },
+    {
+      "prompt_n": 206,
+      "prompt_tps": 651.15,
+      "predicted_n": 256,
+      "decode_tps": 27.17,
+      "ttft_ms": 460.01,
+      "total_ms": 9722.19,
+      "draft_n": 0,
+      "draft_n_accepted": 0,
+      "draft_acceptance_rate": null,
+      "preview": "Write concise C++20 thread-safe ring buffer template template<typename T, size_t N> class SpscRingBuffer using std::atomic acquire/release, ",
+      "task": "cpp_cuda"
+    },
+    {
+      "prompt_n": 193,
+      "prompt_tps": 622.91,
+      "predicted_n": 256,
+      "decode_tps": 26.82,
+      "ttft_ms": 436.31,
+      "total_ms": 9838.07,
+      "draft_n": 0,
+      "draft_n_accepted": 0,
+      "draft_acceptance_rate": null,
+      "preview": "Compare SWA combined with periodic Global Attention layers against standard full attention for 128K-1M token contexts in terms of KV cache m",
+      "task": "en_analysis"
+    },
+    {
+      "prompt_n": 209,
+      "prompt_tps": 708.22,
+      "predicted_n": 256,
+      "decode_tps": 23.12,
+      "ttft_ms": 438.35,
+      "total_ms": 11347.94,
+      "draft_n": 0,
+      "draft_n_accepted": 0,
+      "draft_acceptance_rate": null,
+      "preview": "Need output JSON array, each step has step, phase, objective, metric keys. Japanese. 5 steps from bottleneck investigation to CUDA kernel op",
+      "task": "ja_agentic_json"
+    }
+  ]
+}

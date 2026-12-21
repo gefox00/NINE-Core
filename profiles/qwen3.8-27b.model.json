@@ -1,0 +1,66 @@
+{
+  "schema_version": "nine_model_analysis_v1",
+  "model_path": "D:\\AI\\LLM\\lmstudio-community\\Qwen3.8-27B-GGUF\\Qwen3.8-27B-Q4_K_M.gguf",
+  "gguf_version": 3,
+  "architecture": "qwen35",
+  "model_class": "Dense",
+  "name": "Qwen_Qwen3.8 27B",
+  "license": "",
+  "total_params": 27320697856,
+  "total_weight_bytes": 16799719424,
+  "total_weight_gib": 15.6460,
+  "hparams": {
+    "n_layers": 65,
+    "n_swa_layers": 0,
+    "n_global_layers": 65,
+    "sliding_window": 0,
+    "n_embd": 5120,
+    "n_ff": 17408,
+    "n_head": 24,
+    "n_kv_head": 4,
+    "gqa_ratio": 6,
+    "head_dim": 256,
+    "vocab_size": 0,
+    "context_length": 262144,
+    "rope_freq_base": 10000000.0,
+    "n_experts": 0,
+    "n_active_experts": 0
+  },
+  "q4k_uniform_g256_audit": {
+    "full_scan": false,
+    "tensors_checked": 439,
+    "tensors_uniform": 0,
+    "blocks_checked": 28096,
+    "blocks_uniform": 0,
+    "is_lossless_g256_eligible": false,
+    "repack_savings_mib": 0.00,
+    "repacked_total_gib": 15.6460
+  },
+  "weight_distribution_mib": {
+    "attn": {"mib": 3437.23, "pct": 21.45},
+    "embed": {"mib": 682.03, "pct": 4.26},
+    "ffn": {"mib": 10046.60, "pct": 62.71},
+    "lm_head": {"mib": 994.63, "pct": 6.21},
+    "norm": {"mib": 2.67, "pct": 0.02},
+    "other": {"mib": 858.30, "pct": 5.36}
+  },
+  "quant_types": {
+    "F32": {"tensors": 360, "mib": 10.19},
+    "Q4_K": {"tensors": 439, "mib": 11694.38},
+    "Q6_K": {"tensors": 67, "mib": 4316.89}
+  },
+  "per_layer_avg_mib": 207.444,
+  "embed_mib": 682.031,
+  "lm_head_mib": 994.629,
+  "kv_cache_estimates_mib": {
+    "8192": {"f16_all": 2080.0, "q8_global_f16_swa": 1105.0, "q4_1_global_f16_swa": 650.0, "q4_1_all": 650.0},
+    "16384": {"f16_all": 4160.0, "q8_global_f16_swa": 2210.0, "q4_1_global_f16_swa": 1300.0, "q4_1_all": 1300.0},
+    "32768": {"f16_all": 8320.0, "q8_global_f16_swa": 4420.0, "q4_1_global_f16_swa": 2600.0, "q4_1_all": 2600.0},
+    "65536": {"f16_all": 16640.0, "q8_global_f16_swa": 8840.0, "q4_1_global_f16_swa": 5200.0, "q4_1_all": 5200.0},
+    "131072": {"f16_all": 33280.0, "q8_global_f16_swa": 17680.0, "q4_1_global_f16_swa": 10400.0, "q4_1_all": 10400.0},
+    "262144": {"f16_all": 66560.0, "q8_global_f16_swa": 35360.0, "q4_1_global_f16_swa": 20800.0, "q4_1_all": 20800.0},
+    "524288": {"f16_all": 133120.0, "q8_global_f16_swa": 70720.0, "q4_1_global_f16_swa": 41600.0, "q4_1_all": 41600.0},
+    "1048576": {"f16_all": 266240.0, "q8_global_f16_swa": 141440.0, "q4_1_global_f16_swa": 83200.0, "q4_1_all": 83200.0}
+  },
+  "dflash2_compatible": false
+}

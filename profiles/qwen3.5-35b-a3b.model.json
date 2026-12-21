@@ -1,0 +1,68 @@
+{
+  "schema_version": "nine_model_analysis_v1",
+  "model_path": "D:\\AI\\LLM\\lmstudio-community\\Qwen3.5-35B-A3B-GGUF\\Qwen3.5-35B-A3B-Q4_K_M.gguf",
+  "gguf_version": 3,
+  "architecture": "qwen35moe",
+  "model_class": "MoE",
+  "name": "Qwen_Qwen3.5 35B A3B",
+  "license": "",
+  "total_params": 34660610688,
+  "total_weight_bytes": 21158128128,
+  "total_weight_gib": 19.7050,
+  "hparams": {
+    "n_layers": 40,
+    "n_swa_layers": 0,
+    "n_global_layers": 40,
+    "sliding_window": 0,
+    "n_embd": 2048,
+    "n_ff": 0,
+    "n_head": 16,
+    "n_kv_head": 2,
+    "gqa_ratio": 8,
+    "head_dim": 256,
+    "vocab_size": 0,
+    "context_length": 262144,
+    "rope_freq_base": 10000000.0,
+    "n_experts": 256,
+    "n_active_experts": 8
+  },
+  "q4k_uniform_g256_audit": {
+    "full_scan": false,
+    "tensors_checked": 355,
+    "tensors_uniform": 0,
+    "blocks_checked": 22720,
+    "blocks_uniform": 96,
+    "is_lossless_g256_eligible": false,
+    "repack_savings_mib": 0.00,
+    "repacked_total_gib": 19.7050
+  },
+  "weight_distribution_mib": {
+    "attn": {"mib": 612.80, "pct": 3.04},
+    "embed": {"mib": 272.81, "pct": 1.35},
+    "ffn": {"mib": 72.66, "pct": 0.36},
+    "lm_head": {"mib": 397.85, "pct": 1.97},
+    "moe_ffn": {"mib": 18680.31, "pct": 92.58},
+    "norm": {"mib": 0.67, "pct": 0.00},
+    "other": {"mib": 140.87, "pct": 0.70}
+  },
+  "quant_types": {
+    "F32": {"tensors": 301, "mib": 84.74},
+    "Q4_K": {"tensors": 355, "mib": 15144.05},
+    "Q5_K": {"tensors": 30, "mib": 330.00},
+    "Q6_K": {"tensors": 47, "mib": 4619.18}
+  },
+  "per_layer_avg_mib": 484.144,
+  "embed_mib": 272.812,
+  "lm_head_mib": 397.852,
+  "kv_cache_estimates_mib": {
+    "8192": {"f16_all": 640.0, "q8_global_f16_swa": 340.0, "q4_1_global_f16_swa": 200.0, "q4_1_all": 200.0},
+    "16384": {"f16_all": 1280.0, "q8_global_f16_swa": 680.0, "q4_1_global_f16_swa": 400.0, "q4_1_all": 400.0},
+    "32768": {"f16_all": 2560.0, "q8_global_f16_swa": 1360.0, "q4_1_global_f16_swa": 800.0, "q4_1_all": 800.0},
+    "65536": {"f16_all": 5120.0, "q8_global_f16_swa": 2720.0, "q4_1_global_f16_swa": 1600.0, "q4_1_all": 1600.0},
+    "131072": {"f16_all": 10240.0, "q8_global_f16_swa": 5440.0, "q4_1_global_f16_swa": 3200.0, "q4_1_all": 3200.0},
+    "262144": {"f16_all": 20480.0, "q8_global_f16_swa": 10880.0, "q4_1_global_f16_swa": 6400.0, "q4_1_all": 6400.0},
+    "524288": {"f16_all": 40960.0, "q8_global_f16_swa": 21760.0, "q4_1_global_f16_swa": 12800.0, "q4_1_all": 12800.0},
+    "1048576": {"f16_all": 81920.0, "q8_global_f16_swa": 43520.0, "q4_1_global_f16_swa": 25600.0, "q4_1_all": 25600.0}
+  },
+  "dflash2_compatible": false
+}

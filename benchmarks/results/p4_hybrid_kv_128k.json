@@ -1,0 +1,162 @@
+{
+  "label": "p4_hybrid_kv_128k",
+  "timestamp": "2026-12-21T09:41:07",
+  "server_exe": "<NINE_CORE_ROOT>\\build-patched\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "131072",
+    "-sm",
+    "tensor",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "q4_1",
+    "-ctv",
+    "q4_1",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "65,35",
+    "--cache-type-k-swa",
+    "f16",
+    "--cache-type-v-swa",
+    "f16",
+    "--model-draft",
+    "<NINE_CORE_ROOT>\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "--spec-type",
+    "draft-dflash",
+    "--spec-draft-n-max",
+    "8",
+    "-ngld",
+    "999",
+    "-devd",
+    "CUDA1"
+  ],
+  "env_vars": {
+    "NINE_CORE_MIRROR_LM_HEAD": "1",
+    "NINE_CORE_G256": "0"
+  },
+  "runs": 2,
+  "decode_tokens": 128,
+  "cache_prompt": false,
+  "cases": [
+    {
+      "target_prompt_tokens": 8192,
+      "actual_prompt_tokens_avg": 13916,
+      "decode_tokens": 128,
+      "prefill_tps": {
+        "avg": 839.52,
+        "median": 839.52,
+        "min": 838.81,
+        "max": 840.23,
+        "stdev": 1.004,
+        "p95": 840.23
+      },
+      "decode_tps": {
+        "avg": 66.435,
+        "median": 66.435,
+        "min": 63.85,
+        "max": 69.02,
+        "stdev": 3.656,
+        "p95": 69.02
+      },
+      "ttft_ms": {
+        "avg": 16762.035,
+        "median": 16762.035,
+        "min": 16703.25,
+        "max": 16820.82,
+        "stdev": 83.135,
+        "p95": 16820.82
+      },
+      "total_latency_ms": {
+        "avg": 18607.5,
+        "median": 18607.5,
+        "min": 18588.89,
+        "max": 18626.11,
+        "stdev": 26.319,
+        "p95": 18626.11
+      },
+      "energy_j_per_decode_token": 3.839,
+      "telemetry": {
+        "sample_count": 151,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 12205.0,
+            "min_vram_free_mib": 3857.0,
+            "avg_power_w": 137.05,
+            "peak_power_w": 150.09,
+            "peak_temp_c": 60.5,
+            "avg_clock_gr_mhz": 2914.7,
+            "avg_util_pct": 46.1
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 8788.0,
+            "min_vram_free_mib": 3326.0,
+            "avg_power_w": 118.0,
+            "peak_power_w": 127.18,
+            "peak_temp_c": 73.2,
+            "avg_clock_gr_mhz": 2039.3,
+            "avg_util_pct": 84.1
+          }
+        ],
+        "total_avg_gpu_power_w": 255.05
+      },
+      "trials": [
+        {
+          "prompt_n": 13916,
+          "prompt_ms": 16590.15,
+          "prompt_tps": 838.81,
+          "predicted_n": 128,
+          "predicted_ms": 1989.15,
+          "decode_tps": 63.85,
+          "ttft_ms": 16703.25,
+          "total_ms": 18626.11,
+          "draft_n": 276,
+          "draft_n_accepted": 92,
+          "draft_acceptance_rate": 0.3333,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\n- **GPU構成**: RTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6)\n- **モデル**: Meta Muse Glimmer 1."
+        },
+        {
+          "prompt_n": 13916,
+          "prompt_ms": 16562.23,
+          "prompt_tps": 840.23,
+          "predicted_n": 128,
+          "predicted_ms": 1840.03,
+          "decode_tps": 69.02,
+          "ttft_ms": 16820.82,
+          "total_ms": 18588.89,
+          "draft_n": 233,
+          "draft_n_accepted": 95,
+          "draft_acceptance_rate": 0.4077,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\n- **GPU構成**: RTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6)\n- **モデル**: Meta Muse Glimmer 1."
+        }
+      ],
+      "draft_acceptance_rate": {
+        "avg": 0.37,
+        "median": 0.37,
+        "min": 0.333,
+        "max": 0.408,
+        "stdev": 0.053,
+        "p95": 0.408
+      }
+    }
+  ],
+  "model_load_s": 9.7
+}

@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NINE-Core 運用コンソール — 非対称マルチGPU LLM推論エンジン</title>
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-wrap">
+        <div class="brand-logo">9C</div>
+        <div>
+          <div class="brand-title">Project NINE-Core 運用コンソール</div>
+          <div class="brand-sub">RTX 4070 Ti SUPER (sm_89) + RTX 3060 (sm_86) + Core Ultra 9 285K / ローカル専用 127.0.0.1:9191</div>
+        </div>
+      </div>
+      <div class="top-status">
+        <span id="topStatePill" class="pill warn"><span class="dot pulse"></span>接続中...</span>
+        <span id="topProfilePill" class="pill muted">Profile: -</span>
+        <span id="topPCorePill" class="pill muted">P-Core固定: -</span>
+        <select id="pollIntervalSel" style="padding:4px 8px;font-size:0.78rem;">
+          <option value="2000" selected>更新 2秒</option>
+          <option value="5000">更新 5秒</option>
+          <option value="0">自動更新停止</option>
+        </select>
+        <button class="btn secondary sm" onclick="quickReloadModel()">再読込</button>
+        <button class="btn danger sm" onclick="unloadModel()">アンロード</button>
+      </div>
+    </header>
+
+    <!-- Left Navigation -->
+    <aside class="sidebar">
+      <nav class="nav-list">
+        <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard')">
+          <span class="nav-icon">📊</span> 監視ダッシュボード
+        </button>
+        <button class="nav-btn" data-tab="models" onclick="switchTab('models')">
+          <span class="nav-icon">⚙️</span> モデル・プロファイル運用
+        </button>
+        <button class="nav-btn" data-tab="chat" onclick="switchTab('chat')">
+          <span class="nav-icon">💬</span> ストリーミング推論テスト
+        </button>
+        <button class="nav-btn" data-tab="benchmarks" onclick="switchTab('benchmarks')">
+          <span class="nav-icon">📈</span> ベンチマーク比較
+        </button>
+        <button class="nav-btn" data-tab="autotune" onclick="switchTab('autotune')">
+          <span class="nav-icon">🧪</span> Auto-Tuning・品質診断
+        </button>
+        <button class="nav-btn" data-tab="logs" onclick="switchTab('logs')">
+          <span class="nav-icon">📜</span> エンジンログ・API連携
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div><b>エンジン版:</b> <span id="sbVariant" class="mono">-</span></div>
+        <div><b>稼働モデル:</b> <span id="sbModel" class="mono">-</span></div>
+        <div><b>累積生成:</b> <span id="sbTotalTok" class="mono">0 tok</span></div>
+        <div class="muted">既存 LM Studio / D:\AI\LLM は読み取り専用保護中</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-view">
+      <div id="globalBanner" class="banner">
+        <span id="globalBannerText">モデルをロード中です...</span>
+        <button class="btn secondary sm" onclick="switchTab('logs')">ログを見る</button>
+      </div>
+
+      <!-- TAB 1: Dashboard -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="grid-6">
+          <div class="kpi">
+            <div class="label">平均 Decode 速度</div>
+            <div class="value" id="kpiDecode">--</div>
+            <div class="sub">tok/s（直近リクエスト）</div>
+          </div>
+          <div class="kpi">
+            <div class="label">平均 Prefill 速度</div>
+            <div class="value" id="kpiPrefill">--</div>
+            <div class="sub">tok/s</div>
+          </div>
+          <div class="kpi">
+            <div class="label">平均 TTFT</div>
+            <div class="value" id="kpiTtft">--</div>
+            <div class="sub">ms（初回トークン）</div>
+          </div>
+          <div class="kpi">
+            <div class="label">DFlash-2 採用率 / ドラフト長</div>
+            <div class="value" id="kpiDflash">--</div>
+            <div class="sub" id="kpiDflashSub">待機中</div>
+          </div>
+          <div class="kpi">
+            <div class="label">GPU 合計消費電力</div>
+            <div class="value" id="kpiPower">--</div>
+            <div class="sub" id="kpiPowerSub">上限 355.5 W</div>
+          </div>
+          <div class="kpi">
+            <div class="label">CPU / RAM 負荷</div>
+            <div class="value" id="kpiHost">--</div>
+            <div class="sub" id="kpiHostSub">Core Ultra 9 285K</div>
+          </div>
+        </div>
+
+        <!-- Dual GPU Cards + Host Card -->
+        <div class="grid-2" id="gpuCardsContainer"></div>
+
+        <!-- Host CPU + RAM Bar -->
+        <div class="card">
+          <h2>ホストシステム（Intel Core Ultra 9 285K / DDR5-4800 64GB） <span id="hostSummaryText" class="mono muted">-</span></h2>
+          <div class="grid-2">
+            <div>
+              <div style="display:flex;justify-content:space-between;" class="mono">
+                <span>CPU 全体使用率</span><span id="cpuPctText">0.0%</span>
+              </div>
+              <div class="bar-wrap"><div id="cpuBar" class="bar-fill ok" style="width:0%"></div></div>
+              <div class="muted">P-Core マスク: <span class="mono">0xc03c03 [0,1,10,11,12,13,22,23]</span> ｜ 補助 NPU: <span class="mono">Intel AI Boost (OpenVINO)</span></div>
+            </div>
+            <div>
+              <div style="display:flex;justify-content:space-between;" class="mono">
+                <span>システム RAM 使用量</span><span id="ramPctText">-</span>
+              </div>
+              <div class="bar-wrap"><div id="ramBar" class="bar-fill" style="width:0%"></div></div>
+              <div class="muted" id="ramDetailText">-</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Real-Time Time-Series Telemetry Charts -->
+        <div class="grid-2">
+          <div class="card">
+            <h2>GPU 使用率 &amp; CPU 使用率推移（リアルタイム）
+              <span class="legend">
+                <span><i style="background:var(--gpu0)"></i>GPU0</span>
+                <span><i style="background:var(--gpu1)"></i>GPU1</span>
+                <span><i style="background:var(--cpu)"></i>CPU</span>
+              </span>
+            </h2>
+            <div class="chart-box"><canvas id="chartUtil" class="chart"></canvas></div>
+          </div>
+          <div class="card">
+            <h2>VRAM 使用量推移 (GiB)
+              <span class="legend">
+                <span><i style="background:var(--gpu0)"></i>GPU0 (16GB)</span>
+                <span><i style="background:var(--gpu1)"></i>GPU1 (12GB)</span>
+              </span>
+            </h2>
+            <div class="chart-box"><canvas id="chartVram" class="chart"></canvas></div>
+          </div>
+          <div class="card">
+            <h2>GPU 消費電力推移 (W)
+              <span class="legend">
+                <span><i style="background:var(--gpu0)"></i>GPU0 (上限228W)</span>
+                <span><i style="background:var(--gpu1)"></i>GPU1 (上限127.5W)</span>
+              </span>
+            </h2>
+            <div class="chart-box"><canvas id="chartPower" class="chart"></canvas></div>
+          </div>
+          <div class="card">
+            <h2>PCIe 転送量推移 (RX+TX MB/s)
+              <span class="legend">
+                <span><i style="background:var(--gpu0)"></i>GPU0 (Gen4 x16)</span>
+                <span><i style="background:var(--pcie)"></i>GPU1 (Gen4 x4)</span>
+              </span>
+            </h2>
+            <div class="chart-box"><canvas id="chartPcie" class="chart"></canvas></div>
+          </div>
+        </div>
+
+        <!-- Model / Layer / Tensor / KV Placement Visualizer -->
+        <div class="card">
+          <h2>現在のモデル配置・レイヤー分割・KV Cache トポロジー <span id="topoMeta" class="mono muted">-</span></h2>
+          <div id="topoContainer" class="topo-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Models & Profiles Control -->
+      <section id="tab-models" class="tab-panel">
+        <div class="card">
+          <h2>1. 運用プロファイル選択（ワンクリックプリセット）</h2>
+          <div id="profileCardsGrid" class="profile-cards"></div>
+        </div>
+
+        <div class="card">
+          <h2>2. モデル選択・詳細パラメータ適用 <button class="btn secondary sm" onclick="loadLocalModels(true)">D:\AI\LLM 再スキャン</button></h2>
+          <div class="form-grid">
+            <div class="field" style="grid-column: span 2;">
+              <label>ローカル GGUF モデル（D:\AI\LLM 読み取り専用）</label>
+              <select id="modelSelect"></select>
+            </div>
+            <div class="field">
+              <label>プロファイル</label>
+              <select id="cfgProfile"></select>
+            </div>
+            <div class="field">
+              <label>Split Mode（分割方式）</label>
+              <select id="cfgSplitMode">
+                <option value="auto">自動（Dense=Tensor / MoE=Layer）</option>
+                <option value="tensor">Parallel Tensor Split (-sm tensor)</option>
+                <option value="layer">Layer Split (-sm layer)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>GPU 分割比 (GPU0,GPU1)</label>
+              <input id="cfgTensorSplit" type="text" value="65,35" placeholder="65,35 / 75,25 / auto" />
+            </div>
+            <div class="field">
+              <label>Context 長</label>
+              <select id="cfgCtx">
+                <option value="8192">8K (8,192)</option>
+                <option value="16384">16K (16,384)</option>
+                <option value="32768" selected>32K (32,768)</option>
+                <option value="65536">64K (65,536)</option>
+                <option value="131072">128K (131,072)</option>
+                <option value="262144">256K (262,144 - Layer保護)</option>
+                <option value="524288">512K (524,288 - Layer保護)</option>
+                <option value="1048576">1M (1,048,576 - Hybrid KV)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Global KV 精度</label>
+              <select id="cfgKvGlobal">
+                <option value="q4_1" selected>Q4_1（推奨・省VRAM）</option>
+                <option value="q8_0">Q8_0</option>
+                <option value="f16">F16（非圧縮）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Local SWA KV 精度</label>
+              <select id="cfgKvSwa">
+                <option value="f16" selected>F16（推奨・高品質維持）</option>
+                <option value="q8_0">Q8_0</option>
+                <option value="q4_1">Q4_1（最小VRAM）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>DFlash-2 ドラフト長 (n_max)</label>
+              <select id="cfgDraftLen">
+                <option value="0">OFF（通常デコード）</option>
+                <option value="4">4（短文・低リスク）</option>
+                <option value="8" selected>8（総合最速 68.6 tok/s）</option>
+                <option value="12">12</option>
+                <option value="15">15（コード特化 最大110.8 tok/s）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>DFlash-2 配置デバイス</label>
+              <select id="cfgDraftDev">
+                <option value="CUDA1" selected>CUDA1 (RTX 3060 推奨)</option>
+                <option value="CUDA0">CUDA0 (RTX 4070 Ti SUPER)</option>
+              </select>
+            </div>
+            <div class="check-row">
+              <input id="cfgG256" type="checkbox" />
+              <label for="cfgG256">独自 Q4_G256 カーネル有効（Draft OFF 時 +3.1〜3.8%）</label>
+            </div>
+            <div class="check-row">
+              <input id="cfgVision" type="checkbox" />
+              <label for="cfgVision">Vision Projector (mmproj) 有効</label>
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-top:16px;">
+            <button id="btnApplyConfig" class="btn ok" onclick="applyCustomLoad()">この構成でモデルをロード / 切替</button>
+            <button class="btn danger" onclick="unloadModel()">モデルをアンロード（VRAM 解放）</button>
+            <span id="loadStatusHint" class="muted"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>現在の起動コマンドライン（ネイティブエンジン）</h2>
+          <pre id="activeCmdBox" class="log-box" style="max-height:130px;">未ロード</pre>
+        </div>
+      </section>
+
+      <!-- TAB 3: Streaming Chat Console -->
+      <section id="tab-chat" class="tab-panel">
+        <div class="chat-layout">
+          <div class="card chat-main">
+            <h2>ストリーミング推論コンソール（SSE / `/v1/chat/completions`）
+              <span id="chatLiveTps" class="pill muted">待機中</span>
+            </h2>
+            <div id="chatMessages" class="chat-messages">
+              <div class="muted">右のプリセットまたは下の入力欄からメッセージを送信してください。トークン生成速度・TTFT・DFlash-2 採用率をリアルタイム計測します。</div>
+            </div>
+            <div class="chat-input-row">
+              <textarea id="chatInput" placeholder="メッセージを入力（Ctrl+Enter で送信）..."></textarea>
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                <button id="btnChatSend" class="btn" onclick="sendStreamChat()">送信</button>
+                <button id="btnChatStop" class="btn danger sm" onclick="abortStreamChat()" disabled>停止</button>
+                <button class="btn secondary sm" onclick="clearChat()">履歴消去</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+            <h2>生成パラメータ</h2>
+            <div class="field">
+              <label>System Prompt</label>
+              <textarea id="chatSystem" rows="3">あなたは優秀なローカルAIアシスタントです。簡潔かつ正確に回答してください。</textarea>
+            </div>
+            <div class="field">
+              <label>Temperature: <span id="tempVal" class="mono">0.2</span></label>
+              <input id="chatTemp" type="range" min="0" max="1.2" step="0.05" value="0.2" oninput="document.getElementById('tempVal').textContent=this.value" />
+            </div>
+            <div class="field">
+              <label>Max Tokens</label>
+              <input id="chatMaxTok" type="number" value="512" min="16" max="8192" step="64" />
+            </div>
+            <div class="field">
+              <label>Reasoning Effort（Glimmer 1.5）</label>
+              <select id="chatReasoning">
+                <option value="low" selected>low（高速・簡潔）</option>
+                <option value="medium">medium</option>
+                <option value="high">high（深い推論）</option>
+              </select>
+            </div>
+            <div>
+              <h3>ワンクリック動作確認プリセット</h3>
+              <div class="btn-row" style="flex-direction:column;align-items:stretch;">
+                <button class="btn secondary sm" onclick="usePreset('RTX 4070 Ti SUPERとRTX 3060の非対称マルチGPU推論でTensor Split 65:35が速い理由を日本語で3行で説明して。')">🇯🇵 日本語技術解説</button>
+                <button class="btn secondary sm" onclick="usePreset('Write a clean Python dataclass-based ring buffer with push, pop, and to_list methods plus a quick test.')">🐍 Python コード生成 (100+ tok/s)</button>
+                <button class="btn secondary sm" onclick="usePreset('Return ONLY valid JSON with keys engine, split_mode, gpus, target_tps.')">📦 厳密 JSON 出力</button>
+                <button class="btn secondary sm" onclick="usePreset('Write a C++20 CUDA kernel template for fused SiLU(gate) * up with grid-stride loop.')">⚡ C++20 / CUDA 生成</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Benchmark Comparison -->
+      <section id="tab-benchmarks" class="tab-panel">
+        <div class="card">
+          <h2>実運用チャット速度比較（LM Studio 2.89.0 vs NINE-Core, 5タスク平均 Decode tok/s）</h2>
+          <div class="chart-box tall"><canvas id="chartBenchChat" class="chart"></canvas></div>
+        </div>
+
+        <div class="card">
+          <h2>実運用チャット比較詳細（`chat_*.json`）</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>構成ラベル</th>
+                  <th>平均 Decode (tok/s)</th>
+                  <th>中央値 Decode (tok/s)</th>
+                  <th>最大 (tok/s)</th>
+                  <th>TTFT 中央値</th>
+                  <th>DFlash 採用率</th>
+                  <th>消費電力効率 (J/tok)</th>
+                  <th>GPU0 Peak</th>
+                  <th>GPU1 Peak</th>
+                </tr>
+              </thead>
+              <tbody id="chatBenchBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>全ベンチマーク履歴（Hybrid KV 8K〜1M・Prefix Cache・DFlash 配置比較）</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ラベル</th>
+                  <th>Prompt 長</th>
+                  <th>Prefill 中央値 (tok/s)</th>
+                  <th>Decode 中央値 (tok/s)</th>
+                  <th>TTFT (ms)</th>
+                  <th>DFlash 採用率</th>
+                  <th>GPU0 Peak VRAM</th>
+                  <th>GPU1 Peak VRAM</th>
+                  <th>消費電力効率 (J/tok)</th>
+                </tr>
+              </thead>
+              <tbody id="allBenchBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Auto-Tuning & Quality -->
+      <section id="tab-autotune" class="tab-panel">
+        <div class="grid-2">
+          <div class="card">
+            <h2>Auto-Tuning 実行制御（粗探索 → 局所探索）</h2>
+            <p class="muted">モデル・プロファイルに応じた最適 GPU 分割比を実機で探索し、`profiles/autotune_history.db` (SQLite) に保存します。実行中は既存モデルを一時アンロードします。</p>
+            <div class="form-grid">
+              <div class="field">
+                <label>対象プロファイル</label>
+                <select id="atProfile">
+                  <option value="FAST_DECODE">FAST_DECODE</option>
+                  <option value="BALANCED">BALANCED</option>
+                  <option value="FAST_PREFILL">FAST_PREFILL</option>
+                  <option value="LOW_POWER">LOW_POWER</option>
+                </select>
+              </div>
+              <div class="field" style="justify-content:flex-end;">
+                <button id="btnRunAutotune" class="btn" onclick="triggerAutotune()">Auto-Tuning を開始</button>
+              </div>
+            </div>
+            <div id="atStatusBox" class="mono muted" style="margin-top:10px;">待機中</div>
+          </div>
+
+          <div class="card">
+            <h2>品質・決定性セルフ診断（`verify_quality.py`）</h2>
+            <p class="muted">現在稼働中のエンジンに対し、決定性一致・日本語QA・厳密JSON・Python実行・複数針長文検索をライブ検証します。</p>
+            <div class="btn-row">
+              <button id="btnRunQualityQuick" class="btn ok" onclick="triggerQuality(true)">クイック品質診断 (5項目)</button>
+              <button id="btnRunQualityFull" class="btn secondary" onclick="triggerQuality(false)">フル品質診断 (10項目)</button>
+              <span id="qualityStatusBadge" class="pill muted">-</span>
+            </div>
+            <div id="qualityResultsList" style="margin-top:12px;"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Auto-Tuning 探索履歴（SQLite: `profiles/autotune_history.db`）</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>日時</th>
+                  <th>プロファイル</th>
+                  <th>候補名</th>
+                  <th>Split</th>
+                  <th>KV (Global/SWA)</th>
+                  <th>Prefill (tok/s)</th>
+                  <th>Decode (tok/s)</th>
+                  <th>TTFT (ms)</th>
+                  <th>GPU0/GPU1 Peak</th>
+                  <th>Score</th>
+                </tr>
+              </thead>
+              <tbody id="autotuneBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: Logs & API -->
+      <section id="tab-logs" class="tab-panel">
+        <div class="card">
+          <h2>リアルタイムエンジンログ
+            <span class="btn-row">
+              <select id="logSource" onchange="refreshLogs()" style="padding:4px 8px;font-size:0.78rem;">
+                <option value="engine">ネイティブ推論エンジン (nine_engine.log)</option>
+                <option value="server">制御サーバー (nine_server_stderr.log)</option>
+              </select>
+              <select id="logLines" onchange="refreshLogs()" style="padding:4px 8px;font-size:0.78rem;">
+                <option value="80">末尾 80行</option>
+                <option value="160" selected>末尾 160行</option>
+                <option value="400">末尾 400行</option>
+              </select>
+              <button class="btn secondary sm" onclick="refreshLogs()">今すぐ更新</button>
+              <button class="btn secondary sm" onclick="copyText(document.getElementById('logViewer').textContent)">コピー</button>
+            </span>
+          </h2>
+          <pre id="logViewer" class="log-box">読み込み中...</pre>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>OpenAI 互換 API クイック接続例（`http://127.0.0.1:9191/v1`）</h2>
+            <pre class="log-box" style="max-height:220px;" id="apiSnippet">from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:9191/v1", api_key="nine-local")
+resp = client.chat.completions.create(
+    model="Muse-Glimmer-1.5-30B-INT4-Q4_K",
+    messages=[{"role": "user", "content": "こんにちは！"}],
+    stream=True,
+)
+for chunk in resp:
+    print(chunk.choices[0].delta.content or "", end="", flush=True)</pre>
+            <div class="btn-row" style="margin-top:8px;">
+              <button class="btn secondary sm" onclick="copyText(document.getElementById('apiSnippet').textContent)">Python コードをコピー</button>
+              <button class="btn secondary sm" onclick="copyText('http://127.0.0.1:9191/v1')">Base URL をコピー</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>実測ハードウェアプロファイル（`profiles/hardware_profile.json`）</h2>
+            <pre id="hwProfileBox" class="log-box" style="max-height:245px;">読み込み中...</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+  <script src="/ui/app.js"></script>
+</body>
+</html>

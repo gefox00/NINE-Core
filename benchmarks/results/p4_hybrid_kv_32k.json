@@ -1,0 +1,176 @@
+{
+  "label": "p4_hybrid_kv_32k",
+  "timestamp": "2026-12-21T09:40:23",
+  "server_exe": "<NINE_CORE_ROOT>\\build-patched\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "32768",
+    "-sm",
+    "tensor",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "q4_1",
+    "-ctv",
+    "q4_1",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "65,35",
+    "--cache-type-k-swa",
+    "f16",
+    "--cache-type-v-swa",
+    "f16",
+    "--model-draft",
+    "<NINE_CORE_ROOT>\\models\\dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "--spec-type",
+    "draft-dflash",
+    "--spec-draft-n-max",
+    "8",
+    "-ngld",
+    "999",
+    "-devd",
+    "CUDA1"
+  ],
+  "env_vars": {
+    "NINE_CORE_MIRROR_LM_HEAD": "1",
+    "NINE_CORE_G256": "0"
+  },
+  "runs": 3,
+  "decode_tokens": 128,
+  "cache_prompt": false,
+  "cases": [
+    {
+      "target_prompt_tokens": 4096,
+      "actual_prompt_tokens_avg": 6966,
+      "decode_tokens": 128,
+      "prefill_tps": {
+        "avg": 835.427,
+        "median": 834.55,
+        "min": 833.51,
+        "max": 838.22,
+        "stdev": 2.474,
+        "p95": 838.22
+      },
+      "decode_tps": {
+        "avg": 74.97,
+        "median": 78.43,
+        "min": 66.68,
+        "max": 79.8,
+        "stdev": 7.212,
+        "p95": 79.8
+      },
+      "ttft_ms": {
+        "avg": 8506.55,
+        "median": 8514.89,
+        "min": 8439.62,
+        "max": 8565.14,
+        "stdev": 63.174,
+        "p95": 8565.14
+      },
+      "total_latency_ms": {
+        "avg": 10144.86,
+        "median": 10087.73,
+        "min": 9993.43,
+        "max": 10353.42,
+        "stdev": 186.671,
+        "p95": 10353.42
+      },
+      "energy_j_per_decode_token": 3.365,
+      "telemetry": {
+        "sample_count": 123,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 11795.0,
+            "min_vram_free_mib": 4267.0,
+            "avg_power_w": 135.22,
+            "peak_power_w": 149.22,
+            "peak_temp_c": 59.3,
+            "avg_clock_gr_mhz": 2918.9,
+            "avg_util_pct": 46.5
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 8552.0,
+            "min_vram_free_mib": 3562.0,
+            "avg_power_w": 117.06,
+            "peak_power_w": 126.1,
+            "peak_temp_c": 72.2,
+            "avg_clock_gr_mhz": 2044.7,
+            "avg_util_pct": 82.2
+          }
+        ],
+        "total_avg_gpu_power_w": 252.28
+      },
+      "trials": [
+        {
+          "prompt_n": 6966,
+          "prompt_ms": 8347.03,
+          "prompt_tps": 834.55,
+          "predicted_n": 128,
+          "predicted_ms": 1619.32,
+          "decode_tps": 78.43,
+          "ttft_ms": 8439.62,
+          "total_ms": 9993.43,
+          "draft_n": 223,
+          "draft_n_accepted": 99,
+          "draft_acceptance_rate": 0.4439,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\n- **GPU構成:** RTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X, PCIe Gen4 x16) + RTX 3060 (sm_86, 12GB, GDDR6, PCIe Gen4 x4)\n- "
+        },
+        {
+          "prompt_n": 6966,
+          "prompt_ms": 8357.44,
+          "prompt_tps": 833.51,
+          "predicted_n": 128,
+          "predicted_ms": 1591.41,
+          "decode_tps": 79.8,
+          "ttft_ms": 8565.14,
+          "total_ms": 10087.73,
+          "draft_n": 224,
+          "draft_n_accepted": 99,
+          "draft_acceptance_rate": 0.442,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\n- **GPU構成:** RTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X, PCIe Gen4 x16) + RTX 3060 (sm_86, 12GB, GDDR6, PCIe Gen4 x4)\n- "
+        },
+        {
+          "prompt_n": 6966,
+          "prompt_ms": 8310.46,
+          "prompt_tps": 838.22,
+          "predicted_n": 128,
+          "predicted_ms": 1904.74,
+          "decode_tps": 66.68,
+          "ttft_ms": 8514.89,
+          "total_ms": 10353.42,
+          "draft_n": 241,
+          "draft_n_accepted": 94,
+          "draft_acceptance_rate": 0.39,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\n- **GPU構成:** RTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6)\n- **モデル:** Meta Muse Glimmer 1."
+        }
+      ],
+      "draft_acceptance_rate": {
+        "avg": 0.425,
+        "median": 0.442,
+        "min": 0.39,
+        "max": 0.444,
+        "stdev": 0.031,
+        "p95": 0.444
+      }
+    }
+  ],
+  "model_load_s": 9.2
+}

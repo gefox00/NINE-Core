@@ -1,0 +1,143 @@
+{
+  "label": "p4_hybrid_kv_256k",
+  "timestamp": "2026-12-21T09:41:58",
+  "server_exe": "<NINE_CORE_ROOT>\\build-patched\\bin\\llama-server.exe",
+  "server_args": [
+    "-m",
+    "D:\\AI\\LLM\\lmstudio-community\\Muse-Glimmer-1.5-30B-GGUF\\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "-ngl",
+    "999",
+    "-c",
+    "262144",
+    "-sm",
+    "layer",
+    "-mg",
+    "0",
+    "-fa",
+    "on",
+    "-ctk",
+    "q4_1",
+    "-ctv",
+    "q4_1",
+    "-b",
+    "2048",
+    "-ub",
+    "512",
+    "-t",
+    "8",
+    "--parallel",
+    "1",
+    "--no-warmup",
+    "--fit",
+    "off",
+    "-ts",
+    "70,30",
+    "--cache-type-k-swa",
+    "f16",
+    "--cache-type-v-swa",
+    "f16"
+  ],
+  "env_vars": {
+    "NINE_CORE_G256": "0"
+  },
+  "runs": 2,
+  "decode_tokens": 128,
+  "cache_prompt": false,
+  "cases": [
+    {
+      "target_prompt_tokens": 8192,
+      "actual_prompt_tokens_avg": 13916,
+      "decode_tokens": 128,
+      "prefill_tps": {
+        "avg": 2015.16,
+        "median": 2015.16,
+        "min": 2014.28,
+        "max": 2016.04,
+        "stdev": 1.245,
+        "p95": 2016.04
+      },
+      "decode_tps": {
+        "avg": 25.97,
+        "median": 25.97,
+        "min": 25.89,
+        "max": 26.05,
+        "stdev": 0.113,
+        "p95": 26.05
+      },
+      "ttft_ms": {
+        "avg": 7005.38,
+        "median": 7005.38,
+        "min": 6992.48,
+        "max": 7018.28,
+        "stdev": 18.243,
+        "p95": 7018.28
+      },
+      "total_latency_ms": {
+        "avg": 11855.815,
+        "median": 11855.815,
+        "min": 11829.63,
+        "max": 11882.0,
+        "stdev": 37.031,
+        "p95": 11882.0
+      },
+      "energy_j_per_decode_token": 11.771,
+      "telemetry": {
+        "sample_count": 97,
+        "gpus": [
+          {
+            "index": 0,
+            "peak_vram_used_mib": 13257.0,
+            "min_vram_free_mib": 2805.0,
+            "avg_power_w": 193.59,
+            "peak_power_w": 230.64,
+            "peak_temp_c": 69.8,
+            "avg_clock_gr_mhz": 2707.6,
+            "avg_util_pct": 77.2
+          },
+          {
+            "index": 1,
+            "peak_vram_used_mib": 6222.0,
+            "min_vram_free_mib": 5892.0,
+            "avg_power_w": 112.08,
+            "peak_power_w": 128.04,
+            "peak_temp_c": 72.9,
+            "avg_clock_gr_mhz": 1909.3,
+            "avg_util_pct": 65.9
+          }
+        ],
+        "total_avg_gpu_power_w": 305.68
+      },
+      "trials": [
+        {
+          "prompt_n": 13916,
+          "prompt_ms": 6902.64,
+          "prompt_tps": 2016.04,
+          "predicted_n": 128,
+          "predicted_ms": 4874.87,
+          "decode_tps": 26.05,
+          "ttft_ms": 6992.48,
+          "total_ms": 11829.63,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\nRTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6) で Meta Muse Glimmer 1.5 30B を推論する非均一パイプラインのボ"
+        },
+        {
+          "prompt_n": 13916,
+          "prompt_ms": 6908.67,
+          "prompt_tps": 2014.28,
+          "predicted_n": 128,
+          "predicted_ms": 4905.99,
+          "decode_tps": 25.89,
+          "ttft_ms": 7018.28,
+          "total_ms": 11882.0,
+          "draft_n": 0,
+          "draft_n_accepted": 0,
+          "draft_acceptance_rate": null,
+          "output_preview": "<|start|>assistant to=user<|message|>### 概要\n- **GPU構成**: RTX 4070 Ti SUPER (sm_89, 16GB, GDDR6X) + RTX 3060 (sm_86, 12GB, GDDR6)\n- **モデル**: Meta Muse Glimmer 1."
+        }
+      ]
+    }
+  ],
+  "model_load_s": 7.66
+}

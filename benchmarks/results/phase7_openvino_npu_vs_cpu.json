@@ -1,0 +1,83 @@
+{
+  "openvino_version": "2024.0.0-14509-34caeefd078-releases/2024/0",
+  "available_devices": {
+    "CPU": "Intel(R) Core(TM) Ultra 9 285K",
+    "GPU.0": "NVIDIA GeForce RTX 4070 Ti SUPER (dGPU)",
+    "GPU.1": "NVIDIA GeForce RTX 3060 (dGPU)",
+    "NPU": "Intel(R) AI Boost"
+  },
+  "benchmarks": [
+    {
+      "device": "CPU",
+      "status": "ok",
+      "batch": 1,
+      "seq_len": 128,
+      "compile_ms": 83.0,
+      "median_ms": 1.048,
+      "mean_ms": 1.082,
+      "p95_ms": 1.344,
+      "throughput_req_s": 954.6,
+      "out_norm": 2.63061
+    },
+    {
+      "device": "NPU",
+      "status": "ok",
+      "batch": 1,
+      "seq_len": 128,
+      "compile_ms": 402.9,
+      "median_ms": 1.557,
+      "mean_ms": 1.565,
+      "p95_ms": 1.812,
+      "throughput_req_s": 642.3,
+      "out_norm": 2.63039
+    },
+    {
+      "device": "CPU",
+      "status": "ok",
+      "batch": 1,
+      "seq_len": 512,
+      "compile_ms": 20.2,
+      "median_ms": 4.382,
+      "mean_ms": 4.339,
+      "p95_ms": 4.999,
+      "throughput_req_s": 228.2,
+      "out_norm": 2.13614
+    },
+    {
+      "device": "NPU",
+      "status": "ok",
+      "batch": 1,
+      "seq_len": 512,
+      "compile_ms": 646.3,
+      "median_ms": 3.291,
+      "mean_ms": 3.147,
+      "p95_ms": 3.357,
+      "throughput_req_s": 303.8,
+      "out_norm": 2.13587
+    },
+    {
+      "device": "CPU",
+      "status": "ok",
+      "batch": 8,
+      "seq_len": 128,
+      "compile_ms": 19.8,
+      "median_ms": 6.51,
+      "mean_ms": 6.664,
+      "p95_ms": 7.989,
+      "throughput_req_s": 1228.9,
+      "out_norm": 7.53267
+    },
+    {
+      "device": "NPU",
+      "status": "ok",
+      "batch": 8,
+      "seq_len": 128,
+      "compile_ms": 629.7,
+      "median_ms": 4.965,
+      "mean_ms": 5.054,
+      "p95_ms": 5.388,
+      "throughput_req_s": 1611.1,
+      "out_norm": 7.53206
+    }
+  ]
+}

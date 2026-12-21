@@ -20,6 +20,8 @@ bool nine_g256_enabled();
 // Registry operations (thread-safe host-side map)
 bool nine_g256_lookup(const void * dev_ptr, nine_g256_entry & out);
 bool nine_g256_has(const void * dev_ptr);
+bool nine_g256_contains_ptr(const void * dev_ptr);
+void nine_g256_unregister_ptr(const void * dev_ptr);
 void nine_g256_unregister_range(const void * base_ptr, size_t size_bytes);
 
 // Check uniform-subblock Q4_K and repack in-place during upload.

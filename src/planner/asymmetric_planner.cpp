@@ -418,6 +418,7 @@ int main(int argc, char** argv) {
     std::ostringstream o;
     o << "{\n";
     o << "  \"schema_version\": \"nine_exec_plan_v1\",\n";
+    o << "  \"model_status\": \"physics_estimate_verify_empirically\",\n";
     o << "  \"profile\": \"" << profile_name << "\",\n";
     o << "  \"model_arch\": \"" << m.arch << "\",\n";
     o << "  \"context_len\": " << ctx << ",\n";

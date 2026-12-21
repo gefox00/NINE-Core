@@ -249,7 +249,7 @@ __global__ void k_nine_fused_swiglu_q4g256_soa(
             u += __shfl_down_sync(0xFFFFFFFFu, u, off);
         }
         if (lane == 0) {
-            const float silu_g = g / (1.0f + __expf(-g));
+            const float silu_g = g / (1.0f + expf(-g));
             const float out_v  = silu_g * u;
             if constexpr (DST_BF16) {
                 reinterpret_cast<nv_bfloat16 *>(Y_raw)[(size_t) m * stride_col_dst + row] = __float2bfloat16(out_v);
@@ -338,19 +338,42 @@ bool nine_g256_lookup(const void * dev_ptr, nine_g256_entry & out) {
 }
 
 bool nine_g256_has(const void * dev_ptr) {
-    if (g_reg_count.load(std::memory_order_relaxed) == 0) return false;
+    if (g_reg_count.load(std::memory_order_relaxed) == 0 || dev_ptr == nullptr) return false;
     std::lock_guard<std::mutex> lk(g_reg_mutex);
     return g_reg.find(dev_ptr) != g_reg.end();
 }
 
+bool nine_g256_contains_ptr(const void * dev_ptr) {
+    if (g_reg_count.load(std::memory_order_relaxed) == 0 || dev_ptr == nullptr) return false;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(dev_ptr);
+    std::lock_guard<std::mutex> lk(g_reg_mutex);
+    if (g_reg.find(dev_ptr) != g_reg.end()) return true;
+    for (const auto & kv : g_reg) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(kv.first);
+        if (p >= base && p < base + kv.second.total_bytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void nine_g256_unregister_ptr(const void * dev_ptr) {
+    if (g_reg_count.load(std::memory_order_relaxed) == 0 || dev_ptr == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_reg_mutex);
+    if (g_reg.erase(dev_ptr) > 0) {
+        g_reg_count.store(g_reg.size(), std::memory_order_relaxed);
+    }
+}
+
 void nine_g256_unregister_range(const void * base_ptr, size_t size_bytes) {
-    if (g_reg_count.load(std::memory_order_relaxed) == 0) return;
+    if (g_reg_count.load(std::memory_order_relaxed) == 0 || base_ptr == nullptr || size_bytes == 0) return;
     const uintptr_t lo = reinterpret_cast<uintptr_t>(base_ptr);
     const uintptr_t hi = lo + size_bytes;
     std::lock_guard<std::mutex> lk(g_reg_mutex);
     for (auto it = g_reg.begin(); it != g_reg.end(); ) {
-        const uintptr_t p = reinterpret_cast<uintptr_t>(it->first);
-        if (p >= lo && p < hi) {
+        const uintptr_t p_lo = reinterpret_cast<uintptr_t>(it->first);
+        const uintptr_t p_hi = p_lo + it->second.total_bytes;
+        if (p_lo < hi && p_hi > lo) {
             it = g_reg.erase(it);
         } else {
             ++it;
@@ -366,6 +389,9 @@ bool nine_g256_try_upload_q4k(
     size_t offset,
     size_t size,
     cudaStream_t stream) {
+    if (tensor && tensor->data) {
+        nine_g256_unregister_range((const char *) tensor->data + offset, size);
+    }
     if (!nine_g256_enabled()) return false;
     if (!tensor_eligible_for_g256(tensor)) return false;
     if (offset != 0 || size == 0 || size != ggml_nbytes(tensor) || (size % 144) != 0) return false;
@@ -398,6 +424,9 @@ bool nine_g256_try_upload_q4k_2d(
     size_t stride_tensor,
     size_t stride_data,
     cudaStream_t stream) {
+    if (tensor && tensor->data && n_copies > 0 && stride_tensor > 0) {
+        nine_g256_unregister_range((const char *) tensor->data + offset, stride_tensor * n_copies);
+    }
     if (!nine_g256_enabled()) return false;
     if (!tensor_eligible_for_g256(tensor)) return false;
     if (offset != 0 || size == 0 || n_copies == 0) return false;
@@ -442,6 +471,9 @@ bool nine_g256_launch_mmvq(
     int64_t stride_col_y,
     int64_t stride_col_dst,
     cudaStream_t stream) {
+    if (nrows <= 0 || k_blocks <= 0 || ncols_dst < 1 || ncols_dst > 16) {
+        return false;
+    }
     log_g256_once();
     const auto * qs = static_cast<const NineQ4G256Qs *>(w_base);
     const auto * dm = reinterpret_cast<const float2 *>(static_cast<const uint8_t *>(w_base) + dm_offset_bytes);
@@ -482,6 +514,9 @@ bool nine_g256_launch_fused_swiglu(
     int64_t stride_col_y,
     int64_t stride_col_dst,
     cudaStream_t stream) {
+    if (nrows <= 0 || k_blocks <= 0 || ncols_dst < 1 || ncols_dst > 16) {
+        return false;
+    }
     log_g256_once();
     const auto * qsg = static_cast<const NineQ4G256Qs *>(wg_base);
     const auto * dmg = reinterpret_cast<const float2 *>(static_cast<const uint8_t *>(wg_base) + dmg_offset_bytes);
@@ -511,6 +546,7 @@ bool nine_g256_launch_fused_swiglu(
 }
 
 void nine_g256_dequant_f32(const void * w_base, size_t dm_offset_bytes, float * dst, int64_t k_elems, cudaStream_t stream) {
+    GGML_ASSERT((k_elems % 256) == 0);
     const int64_t n_blocks = k_elems / 256;
     log_g256_once();
     const auto * qs = static_cast<const NineQ4G256Qs *>(w_base);
@@ -521,6 +557,7 @@ void nine_g256_dequant_f32(const void * w_base, size_t dm_offset_bytes, float * 
 }
 
 void nine_g256_dequant_f16(const void * w_base, size_t dm_offset_bytes, half * dst, int64_t k_elems, cudaStream_t stream) {
+    GGML_ASSERT((k_elems % 256) == 0);
     const int64_t n_blocks = k_elems / 256;
     log_g256_once();
     const auto * qs = static_cast<const NineQ4G256Qs *>(w_base);
@@ -531,6 +568,7 @@ void nine_g256_dequant_f16(const void * w_base, size_t dm_offset_bytes, half * d
 }
 
 void nine_g256_dequant_bf16(const void * w_base, size_t dm_offset_bytes, nv_bfloat16 * dst, int64_t k_elems, cudaStream_t stream) {
+    GGML_ASSERT((k_elems % 256) == 0);
     const int64_t n_blocks = k_elems / 256;
     log_g256_once();
     const auto * qs = static_cast<const NineQ4G256Qs *>(w_base);

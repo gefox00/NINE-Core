@@ -45,6 +45,8 @@ logs/
 benchmarks/results/raw/
 profiles/*.tmp
 profiles/active_plan.json
+profiles/uploads/
+profiles/knowledge/
 
 # IDE
 .vs/

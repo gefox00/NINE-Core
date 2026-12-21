@@ -28,6 +28,7 @@
         </select>
         <button class="btn secondary sm" onclick="quickReloadModel()">再読込</button>
         <button class="btn danger sm" onclick="unloadModel()">アンロード</button>
+        <button class="btn kill sm" onclick="openKillModal()" title="NINE-Core サーバーと推論エンジンを完全停止">⏻ 停止</button>
       </div>
     </header>
 
@@ -42,6 +43,9 @@
         </button>
         <button class="nav-btn" data-tab="chat" onclick="switchTab('chat')">
           <span class="nav-icon">💬</span> ストリーミング推論テスト
+        </button>
+        <button class="nav-btn" data-tab="knowledge" onclick="switchTab('knowledge')">
+          <span class="nav-icon">📚</span> ファイル解析・知識学習
         </button>
         <button class="nav-btn" data-tab="benchmarks" onclick="switchTab('benchmarks')">
           <span class="nav-icon">📈</span> ベンチマーク比較
@@ -278,15 +282,22 @@
       <!-- TAB 3: Streaming Chat Console -->
       <section id="tab-chat" class="tab-panel">
         <div class="chat-layout">
-          <div class="card chat-main">
+          <div id="chatDropZone" class="card chat-main">
             <h2>ストリーミング推論コンソール（SSE / `/v1/chat/completions`）
               <span id="chatLiveTps" class="pill muted">待機中</span>
             </h2>
             <div id="chatMessages" class="chat-messages">
-              <div class="muted">右のプリセットまたは下の入力欄からメッセージを送信してください。トークン生成速度・TTFT・DFlash-2 採用率をリアルタイム計測します。</div>
+              <div class="muted">メッセージ送信、ファイルのドラッグ＆ドロップ・📎 添付、画像ペースト (Ctrl+V) に対応しています。添付ファイルは解析・学習（RAG 蓄積）後に回答へ活用できます。</div>
             </div>
+            <div id="chatVisionHint" class="banner" style="margin-top:8px;padding:7px 10px;font-size:0.78rem;">
+              <span>画像が添付されていますが、現在 Vision (mmproj) が無効です。画像の内容を推論するには VISION プロファイルへ切り替えてください。</span>
+              <button class="btn sm ok" type="button" onclick="quickSwitchVision()">VISION へ切替</button>
+            </div>
+            <div id="chatAttachBar" class="attach-bar" style="display:none;"></div>
             <div class="chat-input-row">
-              <textarea id="chatInput" placeholder="メッセージを入力（Ctrl+Enter で送信）..."></textarea>
+              <input id="chatFileInput" type="file" multiple style="display:none;" onchange="handleChatFilesSelected(this.files); this.value='';" />
+              <button class="btn secondary sm" type="button" onclick="document.getElementById('chatFileInput').click()" title="ファイルを添付（コード/文書/PDF/Office/画像/3D）" style="align-self:stretch;min-width:44px;">📎</button>
+              <textarea id="chatInput" placeholder="メッセージを入力（Ctrl+Enter で送信、ドラッグ＆ドロップ / Ctrl+V 画像貼付可）..."></textarea>
               <div style="display:flex;flex-direction:column;gap:6px;">
                 <button id="btnChatSend" class="btn" onclick="sendStreamChat()">送信</button>
                 <button id="btnChatStop" class="btn danger sm" onclick="abortStreamChat()" disabled>停止</button>
@@ -297,6 +308,14 @@
 
           <div class="card" style="display:flex;flex-direction:column;gap:12px;">
             <h2>生成パラメータ</h2>
+            <div class="check-row">
+              <input id="chatUseRag" type="checkbox" checked />
+              <label for="chatUseRag">📚 学習済み知識を参照（RAG）</label>
+            </div>
+            <div class="field">
+              <label>参照コレクション（空=すべて）</label>
+              <input id="chatRagCollection" type="text" placeholder="default" />
+            </div>
             <div class="field">
               <label>System Prompt</label>
               <textarea id="chatSystem" rows="3">あなたは優秀なローカルAIアシスタントです。簡潔かつ正確に回答してください。</textarea>
@@ -325,6 +344,89 @@
                 <button class="btn secondary sm" onclick="usePreset('Return ONLY valid JSON with keys engine, split_mode, gpus, target_tps.')">📦 厳密 JSON 出力</button>
                 <button class="btn secondary sm" onclick="usePreset('Write a C++20 CUDA kernel template for fused SiLU(gate) * up with grid-stride loop.')">⚡ C++20 / CUDA 生成</button>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3.5: File Analysis & Knowledge Learning -->
+      <section id="tab-knowledge" class="tab-panel">
+        <div class="card">
+          <h2>ファイル添付・解析・知識学習（ハイブリッド RAG / SQLite `profiles/knowledge.db`）
+            <span id="knowStatsPill" class="pill muted">0 docs / 0 chunks</span>
+          </h2>
+          <p class="muted" style="margin-top:0;">
+            テキスト・コード・Markdown・CSV/TSV・JSON・HTML・Office (.docx/.xlsx/.pptx)・PDF・画像 (.png/.jpg/.webp)・3D (.stl/.glb/.obj/.ply/.gguf) に対応。<br />
+            「学習」は読み取り専用 GGUF 重みの勾配更新ではなく、<strong>ハイブリッド RAG（SQLite FTS5 + 256次元日本語/英語ベクトル）への蓄積</strong>と<strong>外部 LoRA/QLoRA 用 SFT JSONL 出力</strong>を行います。
+          </p>
+          <div class="grid-2">
+            <div>
+              <div id="knowDropZone" class="drop-zone" onclick="document.getElementById('knowFileInput').click()">
+                <div style="font-size:1.5rem;">📎</div>
+                <div><b>ここにファイルをドロップ、またはクリックして選択</b></div>
+                <div class="muted">最大 25 MiB / 複数選択可</div>
+                <input id="knowFileInput" type="file" multiple style="display:none;" onchange="handleKnowledgeFiles(this.files); this.value='';" />
+              </div>
+              <div class="form-grid" style="margin-top:10px;">
+                <div class="field">
+                  <label>コレクション名</label>
+                  <input id="knowCollection" type="text" value="default" placeholder="default / docs / specs" />
+                </div>
+                <div class="field">
+                  <label>タグ（カンマ区切り）</label>
+                  <input id="knowTags" type="text" placeholder="spec, cuda, design" />
+                </div>
+              </div>
+              <div class="check-row" style="margin-top:8px;">
+                <input id="knowAutoLearn" type="checkbox" checked />
+                <label for="knowAutoLearn">アップロード時に自動解析＆知識学習（テキスト抽出可能なファイル）</label>
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div class="field">
+                <label>テキスト・調査メモを直接学習</label>
+                <input id="knowNoteTitle" type="text" placeholder="タイトル（例: 社内設計規約）" />
+              </div>
+              <textarea id="knowNoteBody" rows="4" placeholder="学習させたい仕様・メモ・コード解説を貼り付け..."></textarea>
+              <div class="btn-row">
+                <button class="btn ok sm" type="button" onclick="learnKnowledgeNote()">🧠 メモを学習</button>
+                <a class="btn secondary sm" href="/nine/knowledge/export?format=jsonl" style="text-decoration:none;">📤 SFT JSONL 出力</a>
+                <button class="btn secondary sm" type="button" onclick="refreshKnowledge()">🔄 更新</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="knowAnalysisCard" class="card" style="display:none;">
+          <h2>最新ファイル解析結果 <span id="knowAnalysisTitle" class="mono muted"></span></h2>
+          <pre id="knowAnalysisOut" class="log-box" style="max-height:260px;"></pre>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>学習済みナレッジ検索・一覧</h2>
+            <div class="btn-row" style="margin-bottom:8px;">
+              <input id="knowSearchInput" type="text" placeholder="日本語・英語ハイブリッド検索..." style="flex:1;" oninput="searchKnowledge()" />
+              <select id="knowFilterCol" onchange="refreshKnowledge()" style="max-width:140px;">
+                <option value="">全コレクション</option>
+              </select>
+            </div>
+            <div id="knowSearchHits" style="margin-bottom:10px;"></div>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>タイトル</th><th>Collection</th><th>Chunks</th><th>文字数</th><th>操作</th></tr></thead>
+                <tbody id="knowDocsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>添付・解析済みファイル履歴</h2>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>ファイル名</th><th>種別</th><th>サイズ</th><th>状態</th><th>操作</th></tr></thead>
+                <tbody id="knowFilesBody"></tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -491,6 +593,23 @@ for chunk in resp:
     </main>
   </div>
 
+  <div id="killModal" class="modal-backdrop" style="display:none;" onclick="if(event.target===this)closeKillModal()">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-title">⏻ NINE-Core キルスイッチ</div>
+      <p class="muted" style="margin:0;">稼働中の推論エンジン（`llama-server.exe`）および制御サーバー（`127.0.0.1:9191`）を停止します。VRAM は即座に解放されます。</p>
+      <div class="btn-row" style="justify-content:flex-end;margin-top:8px;">
+        <button class="btn secondary sm" type="button" onclick="closeKillModal()">キャンセル</button>
+        <button class="btn danger sm" type="button" onclick="confirmKillServer(false)">VRAM 解放のみ</button>
+        <button class="btn kill sm" type="button" onclick="confirmKillServer(true)">⏻ サーバー完全停止</button>
+      </div>
+    </div>
+  </div>
+  <div id="killedOverlay" class="modal-backdrop" style="display:none;">
+    <div class="modal-card" style="text-align:center;">
+      <div class="modal-title" style="justify-content:center;">🛑 NINE-Core を停止しました</div>
+      <p class="muted" style="margin:0;">再開する場合は `Start-NINE-All.bat` または `NINE-Core-GUI.bat` を実行してください。</p>
+    </div>
+  </div>
   <div id="toastContainer" class="toast-container"></div>
   <script src="/ui/app.js"></script>
 </body>

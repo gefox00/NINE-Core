@@ -83,8 +83,8 @@
 
 ## 5. 実機排他 GPU 計測が必要な未実施項目（Nsight & 同一 `tensor 65/35` G256 一因子比較）
 
-現在、`127.0.0.1:9191` の稼働中サーバー（`llama-server.exe` PID `33036`）が GPU0 `13,072 MiB`・GPU1 `9,441 MiB` を専有しているため、以下のフルモデル排他 GPU 測定は **未実施** とし、`scripts/run_exclusive_gpu_verification.ps1` に一括実行手順として切り出しています：
+現在、`127.0.0.1:9191` の稼働中サーバー（`llama-server.exe`）が GPU0 `13,072 MiB`・GPU1 `9,441 MiB` を専有している状態での計測を避けるため、以下のフルモデル排他 GPU 測定は **未実施** とし、`scripts/run_exclusive_gpu_verification.ps1` に一括実行手順として切り出しています：
 
 1. 同一 `tensor 65/35`（Draft OFF, 同一 GGUF・同一 Hybrid KV）で `NINE_CORE_G256=0` 対 `NINE_CORE_G256=1` だけを一因子変更した Prefill / Decode 分離ベンチ（5 回交互試行）。
 2. `nsys profile` による GPU0 (SM89) / GPU1 (SM86) 別の演算・待機・PCIe 転送方向・実転送量・同期時間の取得（プロファイラ有効時速度は本番速度と分離記録）。
-3. `patches/0003` 更新後の `build-patched\bin\llama-server.exe` 再ビルド（稼働中 PID `33036` のファイルロック解除後に実施）。
+3. `patches/0003` 更新後の `build-patched\bin\ggml-cuda.dll` 再ビルド（**2026-12-22 完了済み**）。

@@ -41,19 +41,25 @@ Guidelines and continuity state for autonomous coding agents (Antigravity, Codex
 # 3. Build NINE-Core patched engine -> build-patched/bin/ (MUST keep explicit /O2 /Ob2 /DNDEBUG and -j 8!)
 .\scripts\build_patched.bat
 
-# 4. Run automated verification suite (pytest)
+# 4. Run automated verification suite (40/40 Python tests)
 .\scripts\run_tests.ps1
 
 # 5. Start / stop local OpenAI + /nine/* + Web UI server (127.0.0.1:9191)
 .\scripts\start_server.ps1 -Profile BALANCED
 .\scripts\stop_server.ps1
 
-# 6. Benchmarks & Quality verification (exclusive GPU)
+# 6. Benchmarks, Quality verification & Exclusive GPU suite (stop live server first)
 python benchmarks\bench_chat_realworld.py --help
+python benchmarks\bench_long_context_niah.py --help
 python benchmarks\run_benchmark.py --help
 python benchmarks\verify_quality.py --url http://127.0.0.1:9191
 python src\autotune\autotuner.py --profile FAST_DECODE
+.\scripts\run_exclusive_gpu_verification.ps1 -RunNsight -RunStagedNiah -RunAutotune
 ```
+
+Key v1.1 control-plane modules:
+- `src/core/engine_config.py`: Shared config resolution, strict validation (4xx with zero active-engine stop), effective-config fingerprinting, and model-preserving profile switches.
+- `src/server/sse_proxy.py`: Unbuffered raw-byte SSE relay with bounded byte-incremental parser and monotonic per-milestone latency metrics.
 
 ## 4. Adopted vs. Rejected Optimizations (DO NOT REPEAT FAILED EXPERIMENTS!)
 

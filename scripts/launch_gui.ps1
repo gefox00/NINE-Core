@@ -19,20 +19,11 @@ try {
 if (-not $up) {
     Write-Host "[NINE-Core GUI] Starting NINE-Core server on 127.0.0.1:$Port (Profile=$Profile)..."
     $startScript = Join-Path $PSScriptRoot "start_server.ps1"
-    $sArgs = @("-ExecutionPolicy", "Bypass", "-File", $startScript, "-Profile", $Profile, "-Port", "$Port")
+    $sArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript, "-Profile", $Profile, "-Port", "$Port")
     if ($NoAutoload) {
-        # Directly launch with --no-autoload
-        $PidFile = Join-Path $Root "logs\nine_server.pid"
-        New-Item -ItemType Directory -Force -Path (Join-Path $Root "logs") | Out-Null
-        $proc = Start-Process -FilePath "python" `
-            -ArgumentList @((Join-Path $Root "src\server\nine_server.py"), "--host", "127.0.0.1", "--port", "$Port", "--profile", $Profile, "--no-autoload") `
-            -WorkingDirectory $Root -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput (Join-Path $Root "logs\nine_server_stdout.log") `
-            -RedirectStandardError (Join-Path $Root "logs\nine_server_stderr.log")
-        Set-Content -Path $PidFile -Value $proc.Id
-    } else {
-        & powershell @sArgs
+        $sArgs += "-NoAutoload"
     }
+    & powershell @sArgs
 
     # Wait briefly for HTTP server socket (usually < 1s since autoload is async)
     for ($i = 0; $i -lt 25; $i++) {

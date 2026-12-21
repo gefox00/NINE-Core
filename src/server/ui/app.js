@@ -8,6 +8,7 @@ let pollTimer = null;
 let currentTab = "dashboard";
 let lastStatus = null;
 let lastBenchData = null;
+let pendingAttachments = [];
 
 function toast(msg, kind = "ok") {
   const c = document.getElementById("toastContainer");
@@ -36,6 +37,7 @@ function switchTab(tab) {
   document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
   if (tab === "benchmarks") loadBenchmarks();
+  if (tab === "knowledge") refreshKnowledge();
   if (tab === "autotune") { loadAutotuneHistory(); refreshQuality(); }
   if (tab === "logs") refreshLogs();
   if (tab === "models" && !localModels.length) loadLocalModels(false);
@@ -509,6 +511,39 @@ async function unloadModel() {
   }
 }
 
+function openKillModal() {
+  const m = document.getElementById("killModal");
+  if (m) m.style.display = "flex";
+}
+
+function closeKillModal() {
+  const m = document.getElementById("killModal");
+  if (m) m.style.display = "none";
+}
+
+async function confirmKillServer(fullShutdown) {
+  closeKillModal();
+  if (!fullShutdown) {
+    await unloadModel();
+    return;
+  }
+  try {
+    if (chatAbortCtrl) { chatAbortCtrl.abort(); chatAbortCtrl = null; }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    await apiJson("/nine/shutdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kill_engine: true }),
+    });
+    const ov = document.getElementById("killedOverlay");
+    if (ov) ov.style.display = "flex";
+    const pill = document.getElementById("topStatePill");
+    if (pill) { pill.className = "pill bad"; pill.textContent = "停止済み"; }
+  } catch (e) {
+    toast(`停止要求失敗: ${e.message}`, "bad");
+  }
+}
+
 /* ---------- Streaming SSE Chat ---------- */
 
 function usePreset(text) {
@@ -530,20 +565,218 @@ function abortStreamChat() {
   }
 }
 
+function fmtBytes(n) {
+  if (!n || n < 1024) return `${n || 0} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || "");
+      const idx = s.indexOf(",");
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    reader.onerror = () => reject(reader.error || new Error("File read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function escHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function renderChatAttachments() {
+  const bar = document.getElementById("chatAttachBar");
+  const vHint = document.getElementById("chatVisionHint");
+  if (!bar) return;
+  if (!pendingAttachments.length) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    if (vHint) vHint.classList.remove("show");
+    return;
+  }
+  bar.style.display = "flex";
+  bar.innerHTML = "";
+  let hasImage = false;
+  pendingAttachments.forEach((att, idx) => {
+    if (att.analysis?.kind === "image" && att.analysis?.image_data_url) hasImage = true;
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    if (att.analysis?.image_data_url) {
+      const img = document.createElement("img");
+      img.src = att.analysis.image_data_url;
+      img.alt = att.filename;
+      chip.appendChild(img);
+    } else {
+      const ico = document.createElement("span");
+      ico.textContent = att.analysis?.kind === "pdf" ? "📕" : att.analysis?.kind === "table" ? "📊" : att.analysis?.kind === "model3d" ? "🧊" : "📄";
+      chip.appendChild(ico);
+    }
+    const label = document.createElement("span");
+    label.textContent = `${att.filename} (${fmtBytes(att.analysis?.size_bytes)})`;
+    chip.appendChild(label);
+
+    const bAna = document.createElement("button");
+    bAna.className = "btn secondary sm";
+    bAna.textContent = "解析";
+    bAna.onclick = () => showAnalysisCard(att.analysis);
+    chip.appendChild(bAna);
+
+    if (att.analysis?.text_extracted) {
+      const bLearn = document.createElement("button");
+      bLearn.className = "btn ok sm";
+      bLearn.textContent = att.learned ? "済" : "学習";
+      bLearn.disabled = Boolean(att.learned);
+      bLearn.onclick = () => learnPendingAttachment(idx);
+      chip.appendChild(bLearn);
+    }
+
+    const bRm = document.createElement("button");
+    bRm.className = "btn danger sm";
+    bRm.textContent = "✕";
+    bRm.onclick = () => { pendingAttachments.splice(idx, 1); renderChatAttachments(); };
+    chip.appendChild(bRm);
+    bar.appendChild(chip);
+  });
+  const visionOn = Boolean(lastStatus?.active_config?.use_vision);
+  if (vHint) vHint.classList.toggle("show", hasImage && !visionOn);
+}
+
+function showAnalysisCard(analysis) {
+  if (!analysis) return;
+  const card = document.getElementById("knowAnalysisCard");
+  const title = document.getElementById("knowAnalysisTitle");
+  const out = document.getElementById("knowAnalysisOut");
+  if (!card || !out) return;
+  card.style.display = "block";
+  title.textContent = `— ${analysis.summary || analysis.filename}`;
+  const clean = { ...analysis };
+  delete clean.image_data_url;
+  delete clean.text_extracted;
+  out.textContent = JSON.stringify(clean, null, 2);
+  switchTab("knowledge");
+}
+
+async function quickSwitchVision() {
+  try {
+    await apiJson("/nine/load", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ async: true, profile: "VISION" }),
+    });
+    toast("VISION プロファイル (mmproj) へ切り替え中...");
+    refreshLive();
+  } catch (e) {
+    toast(`VISION 切替失敗: ${e.message}`, "bad");
+  }
+}
+
+async function handleChatFilesSelected(fileList) {
+  const files = Array.from(fileList || []);
+  for (const f of files) {
+    try {
+      const b64 = await fileToBase64(f);
+      const res = await apiJson("/nine/files/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, save: true }),
+      });
+      pendingAttachments.push({ filename: f.name, b64, mime_type: f.type || "", analysis: res.analysis, saved: res.saved, learned: false });
+      toast(`添付・解析完了: ${f.name}`);
+    } catch (e) {
+      toast(`添付エラー (${f.name}): ${e.message}`, "bad");
+    }
+  }
+  renderChatAttachments();
+}
+
+async function learnPendingAttachment(idx) {
+  const att = pendingAttachments[idx];
+  if (!att) return;
+  try {
+    const col = document.getElementById("chatRagCollection")?.value.trim() || "default";
+    const res = await apiJson("/nine/knowledge/learn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filename: att.filename,
+        content_base64: att.b64,
+        mime_type: att.mime_type || undefined,
+        collection: col,
+        save: false,
+      }),
+    });
+    att.learned = true;
+    renderChatAttachments();
+    toast(`学習完了 (${res.learned.status}): ${att.filename} → ${res.learned.chunk_count} チャンク`);
+  } catch (e) {
+    toast(`学習エラー: ${e.message}`, "bad");
+  }
+}
+
 async function sendStreamChat() {
   const inputEl = document.getElementById("chatInput");
   const text = inputEl.value.trim();
-  if (!text) return;
+  const atts = [...pendingAttachments];
+  if (!text && !atts.length) return;
 
   const box = document.getElementById("chatMessages");
   if (!chatHistory.length) box.innerHTML = "";
 
-  chatHistory.push({ role: "user", content: text });
+  // Build prompt payload combining text, RAG hits, extracted file text, and Vision image_url parts
+  let displayPrompt = text || "(添付ファイルを解析してください)";
+  let promptParts = [];
+  if (atts.length) {
+    const attSections = atts.map((a) => {
+      const an = a.analysis || {};
+      let sec = `### 添付ファイル: ${an.filename || a.filename}\n- 概要: ${an.summary || ""}\n`;
+      if (an.extraction_note) sec += `- 注記: ${an.extraction_note}\n`;
+      if (an.outline && an.outline.length) sec += `- 構造: ${an.outline.slice(0, 12).join(", ")}\n`;
+      if (an.stats?.table?.schema) sec += `- 列スキーマ: ${JSON.stringify(an.stats.table.schema.slice(0, 16))}\n`;
+      if (an.text_extracted) {
+        const snippet = an.text_extracted.length > 18000 ? an.text_extracted.slice(0, 18000) + "\n...(省略)" : an.text_extracted;
+        sec += `\n\`\`\`\n${snippet}\n\`\`\``;
+      }
+      return sec;
+    });
+    promptParts.push(attSections.join("\n\n"));
+  }
+  let ragSources = [];
+  if (document.getElementById("chatUseRag")?.checked && text) {
+    try {
+      const col = encodeURIComponent(document.getElementById("chatRagCollection")?.value.trim() || "");
+      const rdata = await apiJson(`/nine/knowledge?q=${encodeURIComponent(text)}&top_k=4${col ? `&collection=${col}` : ""}`);
+      if (rdata.hits && rdata.hits.length) {
+        ragSources = rdata.hits.map((h) => `${h.title} (${h.score})`);
+        const ragTxt = rdata.hits.map((h, i) => `[出典${i + 1}: ${h.title} / ${h.section} | score=${h.score}]\n${h.content}`).join("\n\n");
+        promptParts.unshift(`### 参照知識ベース（RAG 学習済み情報）\n${ragTxt}`);
+      }
+    } catch {}
+  }
+
+  const combinedText = (promptParts.length ? promptParts.join("\n\n") + "\n\n---\n\n" : "") + displayPrompt;
+  const imgUrls = atts.map((a) => a.analysis?.image_data_url).filter(Boolean);
+  const userMsgContent = imgUrls.length
+    ? [{ type: "text", text: combinedText }, ...imgUrls.map((u) => ({ type: "image_url", image_url: { url: u } }))]
+    : combinedText;
+
+  chatHistory.push({ role: "user", content: userMsgContent });
   inputEl.value = "";
+  pendingAttachments = [];
+  renderChatAttachments();
 
   const userDiv = document.createElement("div");
   userDiv.className = "msg user";
-  userDiv.textContent = text;
+  userDiv.textContent = displayPrompt + (atts.length ? `\n📎 添付: ${atts.map((a) => a.filename).join(", ")}` : "") + (ragSources.length ? `\n📚 RAG: ${ragSources.join(", ")}` : "");
+  if (imgUrls.length) {
+    const imgWrap = document.createElement("div");
+    imgWrap.className = "msg-imgs";
+    imgUrls.forEach((u) => { const im = document.createElement("img"); im.src = u; imgWrap.appendChild(im); });
+    userDiv.appendChild(imgWrap);
+  }
   box.appendChild(userDiv);
 
   const botDiv = document.createElement("div");
@@ -664,6 +897,146 @@ async function sendStreamChat() {
     btnSend.disabled = false;
     btnStop.disabled = true;
     chatAbortCtrl = null;
+  }
+}
+
+/* ---------- File Analysis & Knowledge Learning Tab ---------- */
+
+async function handleKnowledgeFiles(fileList) {
+  const files = Array.from(fileList || []);
+  const col = document.getElementById("knowCollection")?.value.trim() || "default";
+  const tags = (document.getElementById("knowTags")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const autoLearn = Boolean(document.getElementById("knowAutoLearn")?.checked);
+
+  for (const f of files) {
+    try {
+      const b64 = await fileToBase64(f);
+      const anaRes = await apiJson("/nine/files/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, save: true }),
+      });
+      const card = document.getElementById("knowAnalysisCard");
+      const title = document.getElementById("knowAnalysisTitle");
+      const out = document.getElementById("knowAnalysisOut");
+      card.style.display = "block";
+      title.textContent = `— ${anaRes.analysis.summary || f.name}`;
+      const clean = { ...anaRes.analysis };
+      delete clean.image_data_url;
+      delete clean.text_extracted;
+      out.textContent = JSON.stringify(clean, null, 2);
+
+      if (autoLearn && anaRes.analysis.text_extracted) {
+        const lRes = await apiJson("/nine/knowledge/learn", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename: f.name, content_base64: b64, mime_type: f.type || undefined, collection: col, tags, save: false }),
+        });
+        toast(`解析＆学習完了 (${lRes.learned.status}): ${f.name} (${lRes.learned.chunk_count} チャンク)`);
+      } else {
+        toast(`解析・保存完了: ${f.name}`);
+      }
+    } catch (e) {
+      toast(`処理エラー (${f.name}): ${e.message}`, "bad");
+    }
+  }
+  refreshKnowledge();
+}
+
+async function learnKnowledgeNote() {
+  const title = document.getElementById("knowNoteTitle").value.trim() || "学習メモ";
+  const text = document.getElementById("knowNoteBody").value.trim();
+  if (!text) return toast("学習するテキストを入力してください", "bad");
+  const col = document.getElementById("knowCollection")?.value.trim() || "default";
+  const tags = (document.getElementById("knowTags")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+  try {
+    const res = await apiJson("/nine/knowledge/learn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, text, collection: col, tags }),
+    });
+    document.getElementById("knowNoteBody").value = "";
+    toast(`メモを学習しました (${res.learned.chunk_count} チャンク)`);
+    refreshKnowledge();
+  } catch (e) {
+    toast(`メモ学習失敗: ${e.message}`, "bad");
+  }
+}
+
+async function refreshKnowledge() {
+  try {
+    const colSel = document.getElementById("knowFilterCol");
+    const curCol = colSel?.value || "";
+    const q = document.getElementById("knowSearchInput")?.value.trim() || "";
+    const [kData, fData] = await Promise.all([
+      apiJson(`/nine/knowledge?${new URLSearchParams({ ...(q ? { q } : {}), ...(curCol ? { collection: curCol } : {}), top_k: "8" })}`),
+      apiJson("/nine/files"),
+    ]);
+
+    const st = kData.stats || {};
+    document.getElementById("knowStatsPill").textContent = `${st.document_count || 0} docs / ${st.chunk_count || 0} chunks`;
+
+    if (colSel) {
+      const cols = (st.collections || []).map((c) => c.collection);
+      colSel.innerHTML = `<option value="">全コレクション</option>` + cols.map((c) => `<option value="${escHtml(c)}" ${c === curCol ? "selected" : ""}>${escHtml(c)}</option>`).join("");
+    }
+
+    const hitsBox = document.getElementById("knowSearchHits");
+    if (q && kData.hits && kData.hits.length) {
+      hitsBox.innerHTML = kData.hits.map((h) => `<div class="hit-card"><div class="hit-head"><span>${escHtml(h.title)} — ${escHtml(h.section)}</span><span>score ${h.score}</span></div><div>${escHtml(h.content.slice(0, 260))}${h.content.length > 260 ? "..." : ""}</div></div>`).join("");
+    } else if (q) {
+      hitsBox.innerHTML = `<div class="muted">該当するチャンクがありません。</div>`;
+    } else {
+      hitsBox.innerHTML = "";
+    }
+
+    const docsBody = document.getElementById("knowDocsBody");
+    docsBody.innerHTML = (kData.documents || []).map((d) => `
+      <tr>
+        <td title="${escHtml(d.source_uri)}">${escHtml(d.title)}</td>
+        <td class="mono">${escHtml(d.collection)}</td>
+        <td class="mono">${d.chunk_count}</td>
+        <td class="mono">${d.char_count}</td>
+        <td><button class="btn danger sm" onclick="deleteKnowDoc(${d.id})">削除</button></td>
+      </tr>`).join("") || `<tr><td colspan="5" class="muted">まだ学習済みドキュメントはありません。</td></tr>`;
+
+    const filesBody = document.getElementById("knowFilesBody");
+    filesBody.innerHTML = (fData.files || []).map((f) => `
+      <tr>
+        <td title="${escHtml(f.summary)}">${escHtml(f.filename)}</td>
+        <td class="mono">${escHtml(f.kind)}</td>
+        <td class="mono">${fmtBytes(f.size_bytes)}</td>
+        <td class="mono">${escHtml(f.extraction_status)}</td>
+        <td><button class="btn danger sm" onclick="deleteSavedFile(${f.id})">削除</button></td>
+      </tr>`).join("") || `<tr><td colspan="5" class="muted">まだ添付ファイル履歴はありません。</td></tr>`;
+  } catch (e) {
+    toast(`知識ベース読込失敗: ${e.message}`, "bad");
+  }
+}
+
+let _knowSearchTimer = null;
+function searchKnowledge() {
+  clearTimeout(_knowSearchTimer);
+  _knowSearchTimer = setTimeout(refreshKnowledge, 180);
+}
+
+async function deleteKnowDoc(id) {
+  try {
+    await apiJson(`/nine/knowledge/${id}`, { method: "DELETE" });
+    toast("学習ドキュメントを削除しました");
+    refreshKnowledge();
+  } catch (e) {
+    toast(`削除失敗: ${e.message}`, "bad");
+  }
+}
+
+async function deleteSavedFile(id) {
+  try {
+    await apiJson(`/nine/files/${id}`, { method: "DELETE" });
+    toast("保存ファイルを削除しました");
+    refreshKnowledge();
+  } catch (e) {
+    toast(`削除失敗: ${e.message}`, "bad");
   }
 }
 
@@ -839,10 +1212,41 @@ document.getElementById("pollIntervalSel").addEventListener("change", resetPolli
 document.getElementById("chatInput").addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); sendStreamChat(); }
 });
+document.getElementById("chatInput").addEventListener("paste", (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+  if (files.length) {
+    handleChatFilesSelected(files);
+  }
+});
+function wireDropZone(elId, handler) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.addEventListener("dragover", (e) => { e.preventDefault(); el.classList.add("drop-active"); });
+  el.addEventListener("dragleave", () => el.classList.remove("drop-active"));
+  el.addEventListener("drop", (e) => {
+    e.preventDefault();
+    el.classList.remove("drop-active");
+    if (e.dataTransfer?.files?.length) handler(e.dataTransfer.files);
+  });
+}
+wireDropZone("chatDropZone", handleChatFilesSelected);
+wireDropZone("knowDropZone", handleKnowledgeFiles);
 window.addEventListener("resize", () => {
   if (currentTab === "dashboard") refreshLive();
   if (currentTab === "benchmarks" && lastBenchData) loadBenchmarks();
 });
+if (typeof ResizeObserver !== "undefined") {
+  let _roTimer = null;
+  const ro = new ResizeObserver(() => {
+    clearTimeout(_roTimer);
+    _roTimer = setTimeout(() => {
+      if (currentTab === "dashboard") refreshLive();
+      if (currentTab === "benchmarks" && lastBenchData) loadBenchmarks();
+    }, 120);
+  });
+  document.querySelectorAll(".chart-box").forEach((el) => ro.observe(el));
+}
 
 (async function init() {
   await Promise.all([loadProfiles(), loadLocalModels(false), loadHardwareSummary()]);

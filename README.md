@@ -54,7 +54,8 @@ NINE-Core は、演算性能・VRAM 容量・PCIe 帯域が異なる異種マル
 
 - **日本語運用コンソール**: `http://127.0.0.1:9191/ui`（6 タブ・オフライン動作）
 - **OpenAI 互換 API**: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`
-- **NINE-Core 管理 API**: `GET /nine/{hardware,telemetry,status,metrics,profiles,memory,models/local,benchmarks,autotune/history,logs,quality}`, `POST /nine/{load,unload,autotune,quality}`
+- **NINE-Core 管理 API**: `GET /nine/{hardware,telemetry,status,metrics,profiles,memory,models/local,benchmarks,autotune/history,logs,quality,files,knowledge,knowledge/export}`, `POST /nine/{load,unload,autotune,quality,files/analyze,knowledge/learn,shutdown}`, `DELETE /nine/{files,knowledge}/{id}`
+- **ファイル添付・解析・知識学習・キルスイッチ (`/ui`)**: チャットタブの `📎 添付` / D&D / `Ctrl+V` 画像貼付と `📚 ファイル解析・知識学習` タブで、コード・文書・CSV/JSON/HTML・Office (`.docx`/`.xlsx`/`.pptx`)・PDF・画像 (Vision `image_url`)・3D/GGUF ヘッダの解析および SQLite ハイブリッド RAG 蓄積・SFT JSONL 出力に対応（読み取り専用 GGUF 重み自体の勾配更新は行いません）。トップバーに `⏻ 停止` キルスイッチ確認モーダルとウィンドウ追従型レスポンシブレイアウトを実装。
 
 ### 2. ビルド・テスト・検証コマンド
 

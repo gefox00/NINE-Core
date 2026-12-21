@@ -1,7 +1,34 @@
 # Changelog — Project NINE-Core
 
 ## [1.1.0] - 2026-12-21
-### Added
+### Added / Hardened (v1.1 Reliability & Measurement Integrity)
+- **Live Engine Lifecycle Protection (`src/core/engine_config.py`, `src/server/nine_server.py`)** (`153ffed`):
+  - Pure config resolution + strict pre-validation returning HTTP 4xx with zero active-engine stops (`stop_count=0`).
+  - Profile-only `POST /nine/load` preserves the currently loaded model; identical effective configs return `restarted: false, kv_cache_invalidated: false`.
+  - Unified exclusive management-job reservation + generation counter across `load`, `load_async`, `unload`, and `autotune`, in-flight drain or HTTP 409, automatic rollback on load failure, and state restoration after `autotune` (`apply_winner` defaults OFF).
+- **Unbuffered SSE Proxy & Separated Metrics (`src/server/sse_proxy.py`)** (`153ffed`):
+  - Eliminated `HTTPResponse.read(4096)` buffering lag; raw bytes stream immediately with a bounded byte-incremental parser resilient to arbitrary UTF-8/CRLF/LF chunk splits.
+  - Monotonic timestamps separated for `first_byte`, `first_sse_event`, `first_reasoning`, `first_content` (excluding `role`-only delta), `first_tool_delta`, `first_visible`, and `completed`; missing `timings` preserved as `null`.
+- **Production-Aligned 3-Stage Auto-Tuner (`src/autotune/autotuner.py`)** (`3c06de0`):
+  - Shares `engine_config.py` with `nine_server.py`, supports `--mode full` and `--mode legacy-split`, resumable 3-stage search, and non-destructive SQLite v1→v2 migration.
+- **CUDA `Q4_G256` Safety & Verification (`patches/0003`, `kernels/quantization/`)** (`868b56e`):
+  - Closed 6 potential `Q4_K` misread paths after in-place SoA repacking, verified clean patch application on `6a72ead`, `nvcc -c` compilation of 5 translation units, SM89/SM86 numerical parity (`26/26` PASS), and NaN/Inf negative detection (`--test-nan-injection` exit code `2`).
+- **Benchmark & Quality Separation (`benchmarks/`, `docs/`)** (`7df99bf`, `608c22c`):
+  - Split `verify_quality.py` into `smoke` vs `functional` tiers and removed host `exec()`; added staged 8K→1M `bench_long_context_niah.py`, 5× interleaved `bench_chat_realworld.py`, and exclusive-GPU runner `scripts/run_exclusive_gpu_verification.ps1`.
+  - Marked `tests/fixtures/*.bin` as binary in `.gitattributes`.
+- **Cleanup** (`c4c5f94`, 2026-12-22): Removed unused Python imports (`engine_config.py`, tests, benchmarks) and unused `.grid-3` CSS rule in `src/server/ui/styles.css`.
+- **File Attachment, Analysis & Hybrid Knowledge Learning (`src/core/file_intel.py`, `src/server/nine_server.py`, `src/server/ui/`)**:
+  - Pure-Python + optional Pillow file analyzer supporting code/text/cp932/Markdown/CSV/JSON/HTML, Office OOXML (`.docx`/`.xlsx`/`.pptx`), PDF (`FlateDecode` + scanned detection), images (Vision `image_url` data URL), and 3D/GGUF headers.
+  - Persistent SQLite WAL `KnowledgeStore` (`profiles/knowledge.db`) with FTS5 + 256-dim Japanese/English hybrid retrieval, content-hash dedup, and SFT JSONL export (`/nine/knowledge/export`).
+  - Added `/nine/files` (`GET`/`DELETE`), `/nine/files/analyze` (`POST`), `/nine/knowledge` (`GET`/`DELETE`), `/nine/knowledge/learn` (`POST`), bounded 36 MiB JSON body validation (HTTP 413), chat `📎`/D&D/`Ctrl+V` attachment chips, RAG toggle, and `📚 ファイル解析・知識学習` tab (40/40 Python tests passing).
+- **Kill Switch, Fluid Stretch UI & Launcher Hardening (2026-12-22)**:
+  - Added `POST /nine/shutdown` (clean `mgr.shutdown()` + HTTP shutdown) with topbar `⏻ 停止` confirmation modal and stopped overlay in `/ui`.
+  - Converted `/ui` layout (`styles.css`, `app.js`) to fluid `clamp(...)` / `100dvh` stretch design (viewport-height chat panel, `ResizeObserver` canvas redraw, responsive 960px horizontal sidebar).
+  - Rebuilt `build-patched/bin/ggml-cuda.dll` with latest `patches/0003` (`Q4_G256` misread-path closure + SM86/SM89 kernels).
+  - Hardened `scripts/start_server.ps1` (`-NoAutoload` + `/health` duplicate guard), `scripts/stop_server.ps1` (recursive process-tree termination + `nine_server.py` fallback), and removed duplication in `scripts/launch_gui.ps1`.
+- **Test Suite**: **40/40** Python unit & integration tests passing (`test_nine_core.py` 9, `test_lifecycle_and_sse.py` 11, `test_autotuner.py` 6, `test_quality_and_benchmarks.py` 7, `test_file_intel_and_knowledge.py` 7).
+
+### Added (Operational GUI)
 - **Full Japanese Operational GUI (`src/server/ui/{index.html,styles.css,app.js}`)**:
   - 6-tab zero-dependency offline operations console at `http://127.0.0.1:9191/ui`:
     1. Live Monitoring Dashboard (GPU0/GPU1 VRAM with WDDM safe tick, Util, Temp, Power, Clocks, live PCIe RX/TX MB/s, CPU %, RAM, 4 real-time HTML5 `<canvas>` charts, and Model/Layer/Tensor/KV/DFlash topology diagram).

@@ -33,6 +33,7 @@ Architecture & Reliability Guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
 import ctypes
 import datetime
 import http.client
@@ -69,10 +70,18 @@ from core.engine_config import (  # noqa: E402
     effective_config_fingerprint,
     resolve_engine_config,
 )
+from core.file_intel import (  # noqa: E402
+    MAX_UPLOAD_BYTES,
+    KnowledgeStore,
+    analyze_file_bytes,
+    sanitize_filename,
+)
 from sse_proxy import (  # noqa: E402
     IncrementalSSEMetricsParser,
     iter_unbuffered_http_chunks,
 )
+
+MAX_JSON_BODY_BYTES = 36 * 1024 * 1024  # 36 MiB (fits 25 MiB base64 payload)
 
 BENCH_RESULTS_DIR = ROOT_DIR / "benchmarks" / "results"
 LOGS_DIR = ROOT_DIR / "logs"
@@ -423,6 +432,8 @@ class NineCoreEngineManager:
         *,
         logs_dir: Path | None = None,
         autotune_db_path: Path | None = None,
+        knowledge_db_path: Path | None = None,
+        uploads_dir: Path | None = None,
         default_model: str = DEFAULT_MODEL,
         default_dflash: str = DEFAULT_DFLASH,
         default_mmproj: str = DEFAULT_MMPROJ,
@@ -440,6 +451,10 @@ class NineCoreEngineManager:
         self.prefer_patched = prefer_patched
         self.logs_dir = logs_dir or LOGS_DIR
         self.autotune_db_path = autotune_db_path or (PROFILES_DIR / "autotune_history.db")
+        self.knowledge = KnowledgeStore(
+            knowledge_db_path or (PROFILES_DIR / "knowledge.db"),
+            uploads_dir or (PROFILES_DIR / "uploads"),
+        )
         self.default_model = default_model
         self.default_dflash = default_dflash
         self.default_mmproj = default_mmproj
@@ -1425,7 +1440,10 @@ class NineCoreEngineManager:
         }
 
 
-def make_handler(mgr: NineCoreEngineManager):
+def make_handler(
+    mgr: NineCoreEngineManager,
+    shutdown_cb: Callable[[], None] | None = None,
+):
     class NineRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1441,7 +1459,7 @@ def make_handler(mgr: NineCoreEngineManager):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json_body(self) -> dict[str, Any]:
+        def _read_json_body(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> dict[str, Any]:
             raw_cl = self.headers.get("Content-Length", "0")
             try:
                 cl = int(raw_cl)
@@ -1449,6 +1467,11 @@ def make_handler(mgr: NineCoreEngineManager):
                 raise ConfigValidationError(f"Invalid Content-Length header: {raw_cl}") from exc
             if cl <= 0:
                 return {}
+            if cl > max_bytes:
+                raise ConfigValidationError(
+                    f"Request body too large ({cl} bytes > {max_bytes} bytes)",
+                    status_code=413,
+                )
             data = self.rfile.read(cl)
             try:
                 parsed = json.loads(data.decode("utf-8"))
@@ -1591,9 +1614,31 @@ def make_handler(mgr: NineCoreEngineManager):
         def do_OPTIONS(self) -> None:
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.end_headers()
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            p = parsed.path
+            if p.startswith("/nine/files/"):
+                try:
+                    fid = int(p.split("/nine/files/", 1)[1])
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid file id"})
+                    return
+                ok = mgr.knowledge.delete_file(fid)
+                self._send_json(200 if ok else 404, {"deleted": ok, "id": fid})
+            elif p.startswith("/nine/knowledge/"):
+                try:
+                    did = int(p.split("/nine/knowledge/", 1)[1])
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid doc id"})
+                    return
+                ok = mgr.knowledge.delete_doc(did)
+                self._send_json(200 if ok else 404, {"deleted": ok, "id": did})
+            else:
+                self._send_json(404, {"error": f"Unknown DELETE endpoint: {p}"})
 
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
@@ -1698,6 +1743,33 @@ def make_handler(mgr: NineCoreEngineManager):
                         except Exception:
                             pass
                 self._send_json(200, {"benchmarks": items, "chat_benchmarks": chat_items})
+            elif p == "/nine/files":
+                self._send_json(200, {"files": mgr.knowledge.list_files()})
+            elif p == "/nine/knowledge/export":
+                qs = urllib.parse.parse_qs(parsed.query)
+                col = qs.get("collection", [None])[0] or None
+                payload = mgr.knowledge.export_sft_jsonl(collection=col).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="nine_core_knowledge_sft.jsonl"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(payload)
+            elif p == "/nine/knowledge":
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = qs.get("q", [""])[0].strip()
+                col = qs.get("collection", [None])[0] or None
+                try:
+                    top_k = max(1, min(30, int(qs.get("top_k", ["6"])[0])))
+                except ValueError:
+                    top_k = 6
+                hits = mgr.knowledge.search(q, collection=col, top_k=top_k) if q else []
+                self._send_json(200, {
+                    "stats": mgr.knowledge.stats(),
+                    "documents": mgr.knowledge.list_docs(collection=col),
+                    "hits": hits,
+                })
             elif p == "/v1/models":
                 if mgr.get_status()["state"] == "ready":
                     self._proxy_to_engine("GET", "/v1/models")
@@ -1788,8 +1860,132 @@ def make_handler(mgr: NineCoreEngineManager):
                     self._send_json(409, {"error": str(exc), "type": "conflict", **exc.details})
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p == "/nine/files/analyze":
+                try:
+                    req = self._read_json_body()
+                    fname = sanitize_filename(str(req.get("filename", "attachment.bin")))
+                    b64 = str(req.get("content_base64", "")).strip()
+                    if not b64:
+                        raise ConfigValidationError("content_base64 is required", field="content_base64")
+                    if "," in b64 and b64.startswith("data:"):
+                        b64 = b64.split(",", 1)[1]
+                    try:
+                        data = base64.b64decode(b64, validate=True)
+                    except Exception as exc:
+                        raise ConfigValidationError(f"Invalid base64 payload: {exc}", field="content_base64") from exc
+                    if len(data) > MAX_UPLOAD_BYTES:
+                        raise ConfigValidationError(
+                            f"File exceeds {MAX_UPLOAD_BYTES} bytes limit",
+                            field="content_base64",
+                            status_code=413,
+                        )
+                    analysis = analyze_file_bytes(fname, data, req.get("mime_type"))
+                    saved = None
+                    if bool(req.get("save", False)):
+                        saved = mgr.knowledge.save_uploaded_file(fname, data, analysis)
+                    self._send_json(200, {"analysis": analysis, "saved": saved})
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p == "/nine/knowledge/learn":
+                try:
+                    req = self._read_json_body()
+                    col = str(req.get("collection", "default") or "default")
+                    tags = req.get("tags") if isinstance(req.get("tags"), list) else []
+                    title_override = str(req.get("title", "")).strip()
+                    saved = None
+                    analysis = None
+                    if req.get("content_base64"):
+                        fname = sanitize_filename(str(req.get("filename", "attachment.txt")))
+                        b64 = str(req["content_base64"]).strip()
+                        if "," in b64 and b64.startswith("data:"):
+                            b64 = b64.split(",", 1)[1]
+                        try:
+                            data = base64.b64decode(b64, validate=True)
+                        except Exception as exc:
+                            raise ConfigValidationError(f"Invalid base64 payload: {exc}", field="content_base64") from exc
+                        if len(data) > MAX_UPLOAD_BYTES:
+                            raise ConfigValidationError(
+                                f"File exceeds {MAX_UPLOAD_BYTES} bytes limit",
+                                field="content_base64",
+                                status_code=413,
+                            )
+                        analysis = analyze_file_bytes(fname, data, req.get("mime_type"))
+                        text_to_learn = str(analysis.get("text_extracted", "")).strip()
+                        if not text_to_learn:
+                            raise ConfigValidationError(
+                                f"No extractable text found in {fname} ({analysis.get('extraction_status')})",
+                                field="content_base64",
+                                status_code=422,
+                            )
+                        if bool(req.get("save", True)):
+                            saved = mgr.knowledge.save_uploaded_file(fname, data, analysis)
+                        outcome = mgr.knowledge.learn_document(
+                            collection=col,
+                            source_type="file",
+                            source_uri=f"file://{fname}",
+                            title=title_override or fname,
+                            content=text_to_learn,
+                            tags=[str(t) for t in tags],
+                        )
+                    else:
+                        text_to_learn = str(req.get("text", "")).strip()
+                        if not text_to_learn:
+                            raise ConfigValidationError("Either content_base64 or text is required", field="text")
+                        note_title = title_override or str(req.get("filename", "学習メモ")).strip() or "学習メモ"
+                        outcome = mgr.knowledge.learn_document(
+                            collection=col,
+                            source_type="note",
+                            source_uri=f"note://{sanitize_filename(note_title)}",
+                            title=note_title,
+                            content=text_to_learn,
+                            tags=[str(t) for t in tags],
+                        )
+                    self._send_json(200, {
+                        "learned": outcome,
+                        "saved": saved,
+                        "analysis_summary": analysis.get("summary") if analysis else None,
+                        "stats": mgr.knowledge.stats(),
+                    })
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "field": exc.field, "type": "validation_error"})
+                except ValueError as exc:
+                    self._send_json(422, {"error": str(exc), "type": "validation_error"})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc), "type": "internal_error"})
+            elif p == "/nine/shutdown":
+                try:
+                    req = self._read_json_body()
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "type": "validation_error"})
+                    return
+                kill_engine = _opt_bool_field(req, "kill_engine", True)
+                self._send_json(200, {
+                    "status": "shutting_down",
+                    "engine_stop_requested": kill_engine,
+                })
+
+                def _do_shutdown() -> None:
+                    time.sleep(0.18)
+                    if kill_engine:
+                        try:
+                            mgr.shutdown()
+                        except Exception:
+                            pass
+                    if shutdown_cb is not None:
+                        shutdown_cb()
+
+                threading.Thread(target=_do_shutdown, name="nine-kill-switch", daemon=True).start()
             elif p in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses", "/completion"):
-                cl = int(self.headers.get("Content-Length", "0"))
+                try:
+                    cl = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid Content-Length header"})
+                    return
+                if cl > MAX_JSON_BODY_BYTES:
+                    self._send_json(413, {"error": f"Request body exceeds {MAX_JSON_BODY_BYTES} bytes"})
+                    return
                 raw = self.rfile.read(cl) if cl > 0 else b"{}"
                 self._proxy_to_engine("POST", p, body=raw)
             else:
@@ -1814,7 +2010,23 @@ def main() -> int:
     mgr = NineCoreEngineManager(backend_port=args.backend_port, prefer_patched=not args.upstream_only, api_port=args.port)
     mgr.telemetry.start()
 
-    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(mgr))
+    httpd_ref: list[ThreadingHTTPServer] = []
+
+    def _trigger_exit() -> None:
+        if httpd_ref:
+            try:
+                httpd_ref[0].shutdown()
+            except Exception:
+                pass
+
+        def _force_exit() -> None:
+            time.sleep(2.0)
+            os._exit(0)
+
+        threading.Thread(target=_force_exit, daemon=True).start()
+
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(mgr, shutdown_cb=_trigger_exit))
+    httpd_ref.append(httpd)
 
     if not args.no_autoload and Path(args.model).exists():
         load_req: dict[str, Any] = {"model": args.model, "profile": args.profile}

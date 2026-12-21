@@ -236,7 +236,7 @@ function renderTopology(st) {
     `P-Core固定: ${cfg.p_core_affinity_applied ? cfg.p_core_mask_hex : "OFF"}`,
     `Threads: ${cfg.threads}`,
     `Batch/uBatch: ${cfg.batch}/${cfg.ubatch}`,
-    `Intel AI Boost NPU: 補助待機`,
+    `Intel NPU: 採用候補(未接続)`,
   ];
 
   cont.innerHTML = `
@@ -272,6 +272,7 @@ async function refreshLive() {
     const stateLabel = {
       ready: "稼働中 (READY)",
       loading: "ロード中...",
+      autotuning: "Auto-Tune 実行中...",
       unloaded: "未ロード",
       error: "エラー",
       crashed: "異常終了",
@@ -300,10 +301,10 @@ async function refreshLive() {
       ban.className = "banner";
     }
 
-    // KPIs
-    document.getElementById("kpiDecode").textContent = met.request_count ? met.rolling_avg_decode_tps.toFixed(2) : "--";
-    document.getElementById("kpiPrefill").textContent = met.request_count ? met.rolling_avg_prefill_tps.toFixed(1) : "--";
-    document.getElementById("kpiTtft").textContent = met.request_count ? met.rolling_avg_ttft_ms.toFixed(0) : "--";
+    // KPIs (preserve missing timings as '--' instead of 0!)
+    document.getElementById("kpiDecode").textContent = met.rolling_avg_decode_tps_opt != null ? met.rolling_avg_decode_tps_opt.toFixed(2) : "--";
+    document.getElementById("kpiPrefill").textContent = met.rolling_avg_prefill_tps_opt != null ? met.rolling_avg_prefill_tps_opt.toFixed(1) : "--";
+    document.getElementById("kpiTtft").textContent = met.rolling_avg_ttft_ms_opt != null ? met.rolling_avg_ttft_ms_opt.toFixed(0) : "--";
 
     if (cfg.use_dflash) {
       document.getElementById("kpiDflash").textContent =
@@ -783,7 +784,7 @@ async function refreshQuality() {
     badge.textContent = `${r.passed} / ${r.total} PASS`;
     document.getElementById("qualityResultsList").innerHTML = r.checks.map((c) => `
       <div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--border);font-size:0.82rem;">
-        <span class="mono">${c.name}</span>
+        <span class="mono">${c.name} <span class="muted">[${c.tier || "check"}]</span></span>
         <span>${c.passed ? "✅ PASS" : "❌ FAIL"} ${c.timings?.predicted_per_second ? `(${c.timings.predicted_per_second.toFixed(1)} t/s)` : ""}</span>
       </div>`).join("");
   } else {

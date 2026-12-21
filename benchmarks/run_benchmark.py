@@ -82,6 +82,7 @@ class GpuTelemetrySampler:
     def start(self) -> None:
         self.samples.clear()
         self._stop.clear()
+        self._t_start = time.perf_counter()
 
         def _loop() -> None:
             while not self._stop.is_set():
@@ -97,10 +98,23 @@ class GpuTelemetrySampler:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3)
+        integration_s = round(max(0.0, time.perf_counter() - getattr(self, "_t_start", time.perf_counter())), 3)
         if not self.samples:
-            return {}
+            return {
+                "power_scope": "gpu_only_nvidia_smi_board_power_NOT_total_pc",
+                "power_integration_interval_s": integration_s,
+                "power_sample_interval_s": self.interval_s,
+                "sample_count": 0,
+                "gpus": [],
+            }
         n_gpus = len(self.samples[0])
-        summary: dict[str, Any] = {"sample_count": len(self.samples), "gpus": []}
+        summary: dict[str, Any] = {
+            "power_scope": "gpu_only_nvidia_smi_board_power_NOT_total_pc",
+            "power_integration_interval_s": integration_s,
+            "power_sample_interval_s": self.interval_s,
+            "sample_count": len(self.samples),
+            "gpus": [],
+        }
         total_avg_w = 0.0
         for g in range(n_gpus):
             g_rows = [s[g] for s in self.samples if len(s) > g]
@@ -117,21 +131,34 @@ class GpuTelemetrySampler:
                 "avg_util_pct": round(statistics.mean(r["util_pct"] for r in g_rows), 1),
             })
         summary["total_avg_gpu_power_w"] = round(total_avg_w, 2)
+        summary["total_gpu_energy_j"] = round(total_avg_w * integration_s, 2)
         return summary
 
 
-def summarize_series(vals: list[float]) -> dict[str, float]:
-    if not vals:
-        return {"avg": 0.0, "median": 0.0, "min": 0.0, "max": 0.0, "stdev": 0.0, "p95": 0.0}
+def summarize_series(vals: list[float]) -> dict[str, Any]:
+    n = len(vals)
+    if n == 0:
+        return {
+            "n": 0,
+            "avg": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "stdev": 0.0,
+            "p95": None,
+            "p95_unstable_small_sample": True,
+        }
     s = sorted(vals)
-    p95_idx = min(len(s) - 1, max(0, int(math.ceil(0.95 * len(s))) - 1))
+    p95_idx = min(n - 1, max(0, int(math.ceil(0.95 * n)) - 1))
     return {
+        "n": n,
         "avg": round(statistics.mean(s), 3),
         "median": round(statistics.median(s), 3),
         "min": round(s[0], 3),
         "max": round(s[-1], 3),
-        "stdev": round(statistics.stdev(s), 3) if len(s) > 1 else 0.0,
-        "p95": round(s[p95_idx], 3),
+        "stdev": round(statistics.stdev(s), 3) if n > 1 else 0.0,
+        "p95": round(s[p95_idx], 3) if n >= 5 else None,
+        "p95_unstable_small_sample": n < 20,
     }
 
 
@@ -316,8 +343,11 @@ def benchmark_server_config(
             pp_stats = summarize_series([t["prompt_tps"] for t in trials])
             ttft_stats = summarize_series([t["ttft_ms"] for t in trials])
             tot_stats = summarize_series([t["total_ms"] for t in trials])
+            tot_gen_tok = sum(int(t["predicted_n"]) for t in trials)
+            tot_dec_s = sum(float(t["predicted_ms"]) / 1000.0 for t in trials)
+            weighted_decode_tps = round(tot_gen_tok / tot_dec_s, 3) if tot_dec_s > 0 else 0.0
             avg_w = telem.get("total_avg_gpu_power_w", 0.0)
-            j_per_tok = round(avg_w / dec_stats["avg"], 3) if dec_stats["avg"] > 0 else 0.0
+            j_per_tok = round(avg_w / weighted_decode_tps, 3) if weighted_decode_tps > 0 else 0.0
 
             case_summary = {
                 "target_prompt_tokens": plen,
@@ -325,8 +355,13 @@ def benchmark_server_config(
                 "decode_tokens": decode_tokens,
                 "prefill_tps": pp_stats,
                 "decode_tps": dec_stats,
+                "decode_tps_arithmetic_mean": dec_stats["avg"],
+                "decode_tps_weighted_total_tok_per_s": weighted_decode_tps,
+                "total_generated_tokens": tot_gen_tok,
+                "total_decode_s": round(tot_dec_s, 4),
                 "ttft_ms": ttft_stats,
                 "total_latency_ms": tot_stats,
+                "power_scope": "gpu_only_nvidia_smi_board_power_NOT_total_pc",
                 "energy_j_per_decode_token": j_per_tok,
                 "telemetry": telem,
                 "trials": trials,
@@ -380,6 +415,7 @@ def main() -> int:
     ap.add_argument("--extra-arg", action="append", default=[])
     ap.add_argument("--env", action="append", default=[], help="Extra KEY=VALUE env vars (repeatable)")
     ap.add_argument("--cache-prompt", action="store_true", help="Enable server prompt/prefix cache")
+    ap.add_argument("--prefix-cache-bench", action="store_true", help="Measure cold, same-prefix, and mutated-prefix separately")
     args = ap.parse_args()
 
     if args.engine == "lmstudio":
@@ -441,24 +477,64 @@ def main() -> int:
             k, v = item.split("=", 1)
             extra_env_vars[k.strip()] = v.strip()
 
-    res = benchmark_server_config(
-        label=args.label,
-        server_exe=exe,
-        extra_env_paths=extra_paths,
-        server_args=server_args,
-        prompt_lengths=prompt_lengths,
-        decode_tokens=args.decode,
-        runs=args.runs,
-        port=args.port,
-        cache_prompt=args.cache_prompt,
-        extra_env_vars=extra_env_vars,
-    )
+    if args.prefix_cache_bench:
+        # Separately measure cold, same-prefix hit, and mutated-prefix invalidation on the same server
+        from bench_chat_realworld import run_prefix_cache_phases  # noqa: E402
+        env = os.environ.copy()
+        if extra_paths:
+            env["PATH"] = os.pathsep.join(str(p) for p in extra_paths) + os.pathsep + env.get("PATH", "")
+        env.update(extra_env_vars)
+        cmd = [str(exe), "--host", "127.0.0.1", "--port", str(args.port)] + server_args + ["--jinja"]
+        log_dir = ROOT_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_fh = open(log_dir / f"bench_{args.label}_prefix.log", "w", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+        try:
+            wait_server_ready(f"http://127.0.0.1:{args.port}", timeout_s=240.0, proc=proc)
+            phases = run_prefix_cache_phases(f"http://127.0.0.1:{args.port}")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            log_fh.close()
+        res = {
+            "label": args.label,
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            "engine": args.engine,
+            "model_gguf": args.model,
+            "prefix_cache_phases": phases,
+            "cases": [],
+        }
+    else:
+        res = benchmark_server_config(
+            label=args.label,
+            server_exe=exe,
+            extra_env_paths=extra_paths,
+            server_args=server_args,
+            prompt_lengths=prompt_lengths,
+            decode_tokens=args.decode,
+            runs=args.runs,
+            port=args.port,
+            cache_prompt=args.cache_prompt,
+            extra_env_vars=extra_env_vars,
+        )
 
     out_dir = ROOT_DIR / "benchmarks" / "results"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = Path(args.output) if args.output else (out_dir / f"{args.label}.json")
     out_path.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\n[BENCH] Saved results to {out_path}")
+    # Save raw per-trial JSONL alongside summary JSON (§5)
+    jsonl_path = out_path.with_suffix(".raw.jsonl")
+    with open(jsonl_path, "w", encoding="utf-8") as jfh:
+        for case in res.get("cases", []):
+            for idx, tr in enumerate(case.get("trials", [])):
+                row = {"label": args.label, "target_prompt_tokens": case["target_prompt_tokens"], "trial_index": idx, **tr}
+                jfh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print(f"\n[BENCH] Saved results to {out_path} and raw trials to {jsonl_path}")
     return 0
 
 

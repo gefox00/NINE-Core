@@ -93,9 +93,9 @@
             <div class="sub" id="kpiDflashSub">待機中</div>
           </div>
           <div class="kpi">
-            <div class="label">GPU 合計消費電力</div>
+            <div class="label">GPU 合計消費電力（GPUのみ）</div>
             <div class="value" id="kpiPower">--</div>
-            <div class="sub" id="kpiPowerSub">上限 355.5 W</div>
+            <div class="sub" id="kpiPowerSub">GPUボード電力上限 355.5 W</div>
           </div>
           <div class="kpi">
             <div class="label">CPU / RAM 負荷</div>
@@ -116,7 +116,7 @@
                 <span>CPU 全体使用率</span><span id="cpuPctText">0.0%</span>
               </div>
               <div class="bar-wrap"><div id="cpuBar" class="bar-fill ok" style="width:0%"></div></div>
-              <div class="muted">P-Core マスク: <span class="mono">0xc03c03 [0,1,10,11,12,13,22,23]</span> ｜ 補助 NPU: <span class="mono">Intel AI Boost (OpenVINO)</span></div>
+              <div class="muted">P-Core マスク: <span class="mono">0xc03c03 [0,1,10,11,12,13,22,23]</span> ｜ Intel NPU: <span class="mono">合成IR採用候補（実運用未接続）</span></div>
             </div>
             <div>
               <div style="display:flex;justify-content:space-between;" class="mono">
@@ -216,7 +216,7 @@
                 <option value="131072">128K (131,072)</option>
                 <option value="262144">256K (262,144 - Layer保護)</option>
                 <option value="524288">512K (524,288 - Layer保護)</option>
-                <option value="1048576">1M (1,048,576 - Hybrid KV)</option>
+                <option value="1048576">1M (1,048,576 - VRAM確保確認済/実1M NIAH未実施)</option>
               </select>
             </div>
             <div class="field">
@@ -338,18 +338,18 @@
         </div>
 
         <div class="card">
-          <h2>実運用チャット比較詳細（`chat_*.json`）</h2>
+          <h2>実運用チャット速度比較（`chat_*.json`｜GPU電力はGPU2枚のみ・n=1横断集計と5回反復を区別）</h2>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>構成ラベル</th>
-                  <th>平均 Decode (tok/s)</th>
-                  <th>中央値 Decode (tok/s)</th>
+                  <th>単純平均 Decode (tok/s)</th>
+                  <th>横断中央値 (tok/s)</th>
                   <th>最大 (tok/s)</th>
                   <th>TTFT 中央値</th>
                   <th>DFlash 採用率</th>
-                  <th>消費電力効率 (J/tok)</th>
+                  <th>GPUのみ電力効率 (J/tok)</th>
                   <th>GPU0 Peak</th>
                   <th>GPU1 Peak</th>
                 </tr>
@@ -360,20 +360,20 @@
         </div>
 
         <div class="card">
-          <h2>全ベンチマーク履歴（Hybrid KV 8K〜1M・Prefix Cache・DFlash 配置比較）</h2>
+          <h2>全ベンチマーク履歴（Hybrid KV 8K〜1M設定※1M行は実投入6,966 tok・Prefix Cache・DFlash 配置比較）</h2>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>ラベル</th>
-                  <th>Prompt 長</th>
+                  <th>実投入 Prompt 長</th>
                   <th>Prefill 中央値 (tok/s)</th>
                   <th>Decode 中央値 (tok/s)</th>
                   <th>TTFT (ms)</th>
                   <th>DFlash 採用率</th>
                   <th>GPU0 Peak VRAM</th>
                   <th>GPU1 Peak VRAM</th>
-                  <th>消費電力効率 (J/tok)</th>
+                  <th>GPUのみ J/tok</th>
                 </tr>
               </thead>
               <tbody id="allBenchBody"></tbody>

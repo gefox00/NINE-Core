@@ -1,29 +1,23 @@
 # STATUS.md — Project NINE-Core
 
-**最終更新**: 2026-12-21
-**全体ステータス**: **Phase 0 〜 Phase 9 全フェーズ完了・実機検証済み（挑戦目標 60 tok/s 突破: 実運用平均 68.55 tok/s / Python 最大 110.76 tok/s / ライブ API 平均 104.64 tok/s）**
+**最終更新**: 2026-12-21（計測信頼性・無停止時保護・実負荷最適化 改善実装反映）
+**全体ステータス**: **v1.1 信頼性・計測整合アップデート完了（全オフライン/隔離回帰テスト＋SM89/SM86 CUDA 数値検証・パッチ適用検証・5 CUDA ユニット単独コンパイル検証 PASS。排他 GPU 再計測は稼働中サーバー PID `33036` 保護のため `scripts/run_exclusive_gpu_verification.ps1` に切出し済み）**
 
 ---
 
-## フェーズ別進捗一覧
+## 機能・検証ステータス一覧
 
-| Phase | 内容 | 状態 | 主な成果物・実測値 |
+| 領域 | 状態 | 主な成果物・検証結果 | 未実施・制約 |
 |---|---|---|---|
-| **Phase 0** | 実機調査・OSS調査・リポジトリ初期化 | **完了** | Core Ultra 9 285K / 4070 Ti SUPER / 3060 / NPU 実測監査、Strata / llama.cpp / muse-inference / SGLang / vLLM 調査 |
-| **Phase 1** | 独立 CUDA ビルド・基準ベンチマーク | **完了** | `build-upstream/bin/` (`sm_86;sm_89`, `/O2 /Ob2 /DNDEBUG`), LM Studio 2.89.0 vs 独立ビルド実測 |
-| **Phase 2** | Hardware Profiler / Model Analyzer / 非対称配置 / Auto-Tuner | **完了** | `nine-probe.exe`, `nine-analyze.exe` (100% 均一 Q4_K 監査発見), `nine-plan.exe`, `autotuner.py` (SQLite 履歴で `tensor 65:35` 自動確定) |
-| **Phase 3** | DFlash-2 統合・配置比較・Issue #27833 解消 | **完了** | Patch 2 (`NINE_CORE_MIRROR_LM_HEAD=1`) で `Tensor 65/35 + DFlash-2 CUDA1` 実現: **平均 68.55 / 中央値 62.71 / 最大 110.76 tok/s** (2.62×)、CPU配置 (-40%) は不採用 |
-| **Phase 4** | Hybrid SWA KV Cache・1M 長文・Prefix Cache | **完了** | Patch 1 (PR #35154) 統合: **32K 78.4 tok/s・128K 66.4 tok/s・1M (1,048,576) 専用 VRAM 収容実動作** (ΔPPL +0.0158 vs All-Q4_1 +0.0964)、Prefix Cache TTFT 40.4× 短縮 |
-| **Phase 5** | Nsight Systems 実機解析・Roofline 特定 | **完了** | `docs/PROFILING_ANALYSIS.md`: Layer 75/25 は 95.0% `mul_mat_vec_q`、Tensor 65/35 は 23.1% BF16 AllReduce (中央値 22.4 µs)、実測物理上限の ~82% 到達 |
-| **Phase 6** | 独自 SM86/SM89 CUDA カーネル (`Q4_G256`) | **完了** | `nine_q4g256.{cuh,cu}`: M=1 Decode **+3.1〜+3.8%** (`37.47 tok/s`, ΔPPL `+0.0040`)、M≥4 は Tensor Core `mmq-few` に劣後するため Draft OFF 専用条件付き採用 |
-| **Phase 7** | Intel AI Boost NPU / CPU OpenVINO 検証 | **完了** | `src/backends/openvino/npu_aux_bench.py`: `S=512`/`B=8` で NPU が 285K CPU を **+31〜+33%** 上回り GPU/CPU 競合ゼロを確認 |
-| **Phase 8** | 多モデル横断対応（Qwen / Gemma / Dense / MoE） | **完了** | Qwen3.8-27B Dense (+24.1%)・Gemma-4-31B Dense (+21.5%) で Tensor 65/35 汎用効果実証、Qwen3.5 MoE (136.1 tok/s)・Gemma-4 MoE (95.8 tok/s) は自動 Layer 保護 |
-| **Phase 9** | 運用 GUI・API サーバー・テスト・ドキュメント | **完了** | `127.0.0.1:9191` 全 OpenAI/`/nine/*` API＋6 タブ日本語運用コンソール (`/ui`, リアルタイム PCIe/CPU/GPU グラフ・43 モデル自動検出・SSE チャット・ログ・品質診断・`NINE-Core-GUI.bat` ワンクリック起動)、9/9 自動テスト PASS、`README.md`・レポート一式 |
+| **§1 エンジン保護・状態管理** | **実装・検証済み** | `src/core/engine_config.py`, `src/server/nine_server.py`, `tests/test_lifecycle_and_sse.py` (7/7 PASS): 事前検証4xx停止ゼロ、profileのみPOSTで現在モデル維持、同一設定ノーオペ、単一排他ジョブ予約＋世代管理、インフライトドレイン、失敗時ロールバック、`autotune` 状態復元 | 本番ポート `9191` の実機切替確認は稼働中サーバー再起動後 |
+| **§2 非バッファ SSE・計測分離** | **実装・検証済み** | `src/server/sse_proxy.py`, `tests/fixtures/sse_interop_stream.{bin,expected.json}` (`test_lifecycle_and_sse.py` 4/4 PASS): `read(4096)` 滞留解消、全バイト境界一致、`role`のみdelta除外、欠測`None`保持、切断後カウンタ解放 | `NINE-Agent` 側 UTF-8 境界修正は別指示として提供（Core 外） |
+| **§3 本番一致 Auto-Tuner** | **実装・検証済み** | `src/autotune/autotuner.py`, `tests/test_autotuner.py` (6/6 PASS): `engine_config.py` 共有、`--mode full`/`legacy-split`、3段階探索＋中断再開、実負荷整合スコア、SQLite v1→v2 非破壊移行 | 実機排他 GPU でのフル探索実行（排他スクリプト収録） |
+| **§4 CUDA `Q4_G256` & パッチ** | **実装・検証済み** | `patches/0003` で通常 `Q4_K` 誤読 6 経路を閉鎖＋全 3 パッチの `6a72ead` クリーン適用確認、`nvcc -c` 全 5 翻訳単位コンパイル確認、`nine-kernel-bench.exe --verify-only` SM89/SM86 26/26 PASS、`--test-nan-injection` 終了コード `2` 確認、`docs/CUDA_G256_VERIFICATION.md` | `build-patched` リンク再ビルド（PID `33036` ロック保護）および排他 GPU での同一 `tensor 65/35` G256 一因子 A/B・Nsight 再測 |
+| **§5 品質・ベンチ・文書/UI同期** | **実装・検証済み** | `benchmarks/verify_quality.py` (smoke/functional分離・ホスト`exec`廃止)、`bench_long_context_niah.py` (8K→1M段階)、`bench_chat_realworld.py` (5回交互・正答率・重み付き平均・GPUのみ電力明記)、`npu_aux_bench.py` (合成IR採用候補明記)、`BENCHMARK_REPORT.md`/`README.md`/`ui/` 同期、`tests/test_quality_and_benchmarks.py` | 排他 GPU 上での 5 回交互ベンチ・段階 8K→1M NIAH・変更 prefix 分離ベンチ（`scripts/run_exclusive_gpu_verification.ps1` 収録） |
 
 ---
 
-## 次回セッション向け発展候補（Phase 10 以降）
+## 過去の初期 Phase 0 〜 9 基盤成果（参考・詳細は `docs/BENCHMARK_REPORT.md`）
 
-1. **Tensor Core (`mma.sync`) 対応 `Q4_G256` Few-Row MMQ カーネル (`M=4..16`)**: DFlash-2 検証バッチでも `Q4_G256` の帯域削減 (-8.3%) と INT8 Tensor Core 演算性能を両立する次世代カーネル開発。
-2. **Meta 純正 Packed INT4 (`safetensors` + `packed_quant_config.json`) ダイレクトローダー**: 分数ゼロ点・Group256 係数をそのまま読み込む直接ロード経路の追加。
-3. **Intel NPU 補助推論の `/v1/embeddings` 常駐ワーカー統合**: `S≥512` / バッチ埋め込みリクエストを OpenVINO NPU へ自動ルーティング。
+- 初期実装済みの `nine-probe.exe` / `nine-analyze.exe` / `nine-plan.exe` / `build-upstream` / `build-patched` / 日本語 6 タブ運用 GUI (`/ui`) はすべて維持しつつ、上記 §1〜§5 の計測厳密化・安全性改修を統合済み。
+- 詳細な変更履歴・再現コマンド・検証ログは [docs/IMPLEMENTATION_PROGRESS.md](docs/IMPLEMENTATION_PROGRESS.md) を参照。

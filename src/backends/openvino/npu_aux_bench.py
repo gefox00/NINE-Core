@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """
-NINE-Core Phase 7: Intel AI Boost NPU vs Core Ultra 9 285K CPU Auxiliary Offload Benchmark
+NINE-Core Phase 7: Intel AI Boost NPU vs Core Ultra 9 285K CPU Synthetic IR Microbenchmark
 
-Evaluates OpenVINO heterogeneous offload for lightweight auxiliary models
-(embedding / reranker / prompt-intent classifier) WITHOUT disturbing CUDA GPUs.
-Measures:
-  - Model compile time (NPU AOT vs CPU JIT)
-  - End-to-end single-request latency (including H2D/D2H tensor conversion)
-  - Batched throughput (queries/sec)
-  - Decision verdict: adopt NPU offload ONLY if end-to-end latency/CPU-isolation beats P-Core CPU!
+IMPORTANT (§5 Transparency):
+  - This benchmark constructs a **synthetic random-weight 4-layer 384d FP16 MLP IR**
+    (NOT a trained embedding/reranker model).
+  - It is **NOT connected to live NINE-Core `/v1/embeddings` serving** (`adoption_status: candidate_only`).
+  - It does NOT measure tokenizer/pre-post processing, retrieval accuracy, or concurrent GPU load.
 """
 
 from __future__ import annotations
@@ -96,6 +94,14 @@ def main() -> int:
 
     results = {
         "openvino_version": ov.__version__,
+        "model_kind": "synthetic_random_weight_ir_4L_384d",
+        "trained_model_used": False,
+        "connected_to_live_serving": False,
+        "adoption_status": "candidate_only_not_integrated",
+        "caveat": (
+            "Measures synthetic random-weight FP16 MLP IR inference only; excludes tokenizer/"
+            "pre-post processing, real retrieval accuracy, and concurrent GPU inference contention."
+        ),
         "available_devices": dev_names,
         "benchmarks": [],
     }

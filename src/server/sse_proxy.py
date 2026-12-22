@@ -111,6 +111,8 @@ class IncrementalSSEMetricsParser:
         self.total_bytes: int = 0
         self.events_dispatched: int = 0
         self.done_seen: bool = False
+        self.finish_reason: str | None = None
+        self.sse_error: str | None = None
         self.parse_errors: int = 0
         self.line_overflows: int = 0
         self.client_disconnected: bool = False
@@ -224,10 +226,20 @@ class IncrementalSSEMetricsParser:
         if not isinstance(obj, dict):
             return
 
+        if "error" in obj and obj["error"] is not None:
+            err_obj = obj["error"]
+            if isinstance(err_obj, dict):
+                self.sse_error = str(err_obj.get("message") or err_obj)
+            else:
+                self.sse_error = str(err_obj)
+
         # OpenAI /v1/chat/completions format
         choices = obj.get("choices")
         if isinstance(choices, list) and choices:
             c0 = choices[0] if isinstance(choices[0], dict) else {}
+            fin = c0.get("finish_reason")
+            if isinstance(fin, str) and fin:
+                self.finish_reason = fin
             delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
 
             r_txt = delta.get("reasoning_content")
@@ -324,6 +336,9 @@ class IncrementalSSEMetricsParser:
             "stream": True,
             "client_disconnected": self.client_disconnected,
             "upstream_error": self.upstream_error,
+            "sse_error": self.sse_error,
+            "finish_reason": self.finish_reason,
+            "incomplete_stream": (not self.done_seen and self.finish_reason is None) or (self.sse_error is not None),
             "done_seen": self.done_seen,
             "events_dispatched": self.events_dispatched,
             "parse_errors": self.parse_errors,

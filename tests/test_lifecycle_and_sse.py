@@ -581,6 +581,61 @@ class TestUnbufferedSSEAndMetrics(unittest.TestCase):
         self.assertIsNotNone(m["server_first_content_ms"])
         self.assertTrue(m["done_seen"])
 
+    def test_sse_error_finish_reason_and_incomplete_stream_flagged(self) -> None:
+        # 1. Inline SSE error (exact peg-native failure shape) with no [DONE] or finish_reason
+        err_stream = (
+            b'data: {"choices":[{"delta":{"reasoning_content":"hmm"},"finish_reason":null}]}\n\n'
+            b'data: {"error":{"code":500,"message":"The model produced output that does not match the expected peg-native format"}}\n\n'
+        )
+        p1 = IncrementalSSEMetricsParser(t0=0.0, clock=lambda: 0.02)
+        p1.feed(err_stream)
+        p1.finish()
+        m1 = p1.build_metrics_entry(path="/v1/chat/completions", timestamp="2026-01-01T00:00:00")
+        self.assertIn("peg-native", m1["sse_error"])
+        self.assertIsNone(m1["finish_reason"])
+        self.assertFalse(m1["done_seen"])
+        self.assertTrue(m1["incomplete_stream"])
+        self.assertFalse(m1["timings_present"])
+        self.assertEqual(m1["total_bytes_forwarded"], len(err_stream))
+
+        # 2. Abrupt EOF with neither [DONE] nor finish_reason (no error event)
+        eof_stream = b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'
+        p2 = IncrementalSSEMetricsParser(t0=0.0, clock=lambda: 0.02)
+        p2.feed(eof_stream)
+        p2.finish()
+        m2 = p2.build_metrics_entry(path="/v1/chat/completions", timestamp="2026-01-01T00:00:00")
+        self.assertIsNone(m2["sse_error"])
+        self.assertIsNone(m2["finish_reason"])
+        self.assertFalse(m2["done_seen"])
+        self.assertTrue(m2["incomplete_stream"])
+
+        # 3. Normal stop with finish_reason & [DONE] -> incomplete_stream=False
+        ok_stream = (
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        p3 = IncrementalSSEMetricsParser(t0=0.0, clock=lambda: 0.02)
+        p3.feed(ok_stream)
+        p3.finish()
+        m3 = p3.build_metrics_entry(path="/v1/chat/completions", timestamp="2026-01-01T00:00:00")
+        self.assertIsNone(m3["sse_error"])
+        self.assertEqual(m3["finish_reason"], "stop")
+        self.assertTrue(m3["done_seen"])
+        self.assertFalse(m3["incomplete_stream"])
+
+        # 4. Inline SSE error even if followed by [DONE] must still flag incomplete_stream=True
+        err_done = (
+            b'data: {"error":{"code":500,"message":"boom"}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        p4 = IncrementalSSEMetricsParser(t0=0.0, clock=lambda: 0.02)
+        p4.feed(err_done)
+        p4.finish()
+        m4 = p4.build_metrics_entry(path="/v1/chat/completions", timestamp="2026-01-01T00:00:00")
+        self.assertEqual(m4["sse_error"], "boom")
+        self.assertTrue(m4["done_seen"])
+        self.assertTrue(m4["incomplete_stream"])
+
     def test_unbuffered_sse_proxy_delivers_first_event_before_second_and_handles_disconnect(self) -> None:
         """Reproduces resp.read(4096) stall AND proves NINE-Core proxy forwards event 1 immediately."""
         ev1 = b'data: {"choices":[{"delta":{"content":"first_token"}}]}\n\n'

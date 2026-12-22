@@ -1754,6 +1754,14 @@ def make_handler(
                             path=path,
                             timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                         )
+                        if entry.get("sse_error") or entry.get("incomplete_stream"):
+                            print(
+                                f"[NINE-Server] WARN incomplete SSE on {path}: "
+                                f"finish_reason={entry.get('finish_reason')} done_seen={entry.get('done_seen')} "
+                                f"sse_error={entry.get('sse_error')} upstream_error={entry.get('upstream_error')}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         mgr.record_request_metrics(entry)
                 else:
                     payload = resp.read()

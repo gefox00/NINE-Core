@@ -1,5 +1,20 @@
 # Changelog — Project NINE-Core
 
+## [1.2.0-rc.1] - 2026-12-27
+### Fixed / Hardened (STABILIZATION-01 — Lifecycle, Reasoning Controls & Worker Isolation)
+- **Embedding Worker Pipe Saturation, Direct Python 3.11 Resolution & Orphan Elimination (`src/backends/openvino/embed_service.py`)** (`FIX-01`, `FIX-01B`, `FIX-01C`):
+  - Resolved the direct Python 3.11 `python.exe` interpreter path (`resolve_py311_executable()` / `discover_py311_command()`) instead of invoking `py.exe` (`py -3.11`), ensuring `popen_pid == worker_pid` with zero intermediate launcher processes.
+  - Bound worker processes to a per-handle Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and added kernel-level real `worker_pid` termination verification (`_win32_ensure_pid_terminated`), preventing orphan worker PIDs across RPC timeouts, pipe jams, wrapper launchers, and abnormal host crashes (`TerminateProcess`).
+  - Replaced line-buffered text stdio with unbuffered binary pipes (`text=False, bufsize=0`) and dedicated background `stdin` writer, `stdout` reader, and chunked `stderr` drainer threads under a shared wall-clock RPC deadline; ordered process/job termination strictly before pipe `close()` so 1 MiB unread-`stdin` pipe saturation never deadlocks RPC or `shutdown()`.
+- **Muse-Glimmer Reasoning Strength vs Token Budget Separation & Proxy Canonicalization (`src/core/engine_config.py`, `src/server/nine_server.py`, `benchmarks/`)** (`FIX-02`, `FIX-02B`):
+  - Separated Muse-Glimmer template reasoning strength (`chat_template_kwargs.reasoning_effort` → `8/32/256/512`) from engine token budget (`--reasoning-budget` / `reasoning_budget_tokens`).
+  - Normalized `reasoning_effort=none|off`, `enable_thinking`, and budget alias fields (`reasoning_budget`, `reasoning_budget_tokens`, `thinking_budget_tokens`) cleanly at the `/v1/chat/completions` proxy boundary (`chat_template_kwargs.reasoning_effort="low"` + `reasoning_budget_tokens=0` for `none`/`off` on Muse; HTTP 400 on contradictory combinations; stripped non-canonical aliases before upstream forwarding) and removed conflicting pre-rewrites from `verify_quality.py`, `bench_chat_realworld.py`, and `bench_long_context_niah.py`.
+  - Enforced deterministic failure on thought-only responses (`content=""` with non-empty `reasoning_content`) across quality validators, real-world chat benchmarks, and staged NIAH.
+- **Shutdown Race Fencing & Respawn Prevention (`src/server/nine_server.py`)** (`FIX-03`):
+  - Fenced `shutdown()` / `POST /nine/shutdown` against concurrent `load`, `load_async`, `unload`, `autotune` (`finally:` state restoration), failed-load rollback, `/nine/quality`, `/nine/embeddings`, and in-flight inference so no engine or auxiliary worker can respawn after shutdown begins.
+- **Regression Test Suite (`tests/test_stabilization_01.py`)**:
+  - Expanded automated test suite from 46 to **67/67** passing unit, proxy-boundary, and real Windows hardware PID tests (`21` new stabilization regression tests).
+
 ## [1.1.0] - 2026-12-21
 ### Added / Hardened (v1.1 Reliability & Measurement Integrity)
 - **Live Engine Lifecycle Protection (`src/core/engine_config.py`, `src/server/nine_server.py`)** (`153ffed`):

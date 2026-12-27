@@ -424,14 +424,22 @@ def run_agentic_mock_tool_workflow(
     ]
     tool_trace: list[dict[str, Any]] = []
     final_text = ""
+    reasoning_only_final = False
+    final_finish_reason: str | None = None
 
     for _turn in range(4):
         resp = chat_fn(messages, tools)
-        msg = resp["choices"][0]["message"]
+        choice0 = (resp.get("choices") or [{}])[0]
+        msg = choice0.get("message") or {}
         tcalls = msg.get("tool_calls") or []
         messages.append(msg)
         if not tcalls:
-            final_text = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+            # FIX-02: Never treat internal reasoning_content as a user-visible final answer!
+            content_raw = (msg.get("content") or "").strip()
+            reasoning_raw = (msg.get("reasoning_content") or "").strip()
+            final_text = content_raw
+            reasoning_only_final = bool(not content_raw and reasoning_raw)
+            final_finish_reason = choice0.get("finish_reason")
             break
         for tc in tcalls:
             fn = tc.get("function") or {}
@@ -462,12 +470,14 @@ def run_agentic_mock_tool_workflow(
 
     state_changed = (mock_state["global_kv"] == "q4_1" and mock_state["swa_kv"] == "f16")
     verified_called = bool(mock_state["verified"])
-    final_confirms = ("q4_1" in final_text.lower()) and ("f16" in final_text.lower())
+    final_confirms = (not reasoning_only_final) and ("q4_1" in final_text.lower()) and ("f16" in final_text.lower())
     return {
-        "passed": state_changed and verified_called and final_confirms,
+        "passed": state_changed and verified_called and final_confirms and (not reasoning_only_final),
         "state_changed": state_changed,
         "verified_called": verified_called,
         "final_confirms": final_confirms,
+        "reasoning_only": reasoning_only_final,
+        "finish_reason": final_finish_reason,
         "mock_state": mock_state,
         "tool_trace": tool_trace,
         "final_preview": final_text[:180],
@@ -493,6 +503,7 @@ def chat(
     max_tokens: int = 256,
     reasoning_effort: str = "low",
     tools: list[dict[str, Any]] | None = None,
+    reasoning_budget: int | None = None,
 ) -> tuple[dict[str, Any], float]:
     return chat_messages(
         base_url,
@@ -500,6 +511,7 @@ def chat(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         tools=tools,
+        reasoning_budget=reasoning_budget,
     )
 
 
@@ -509,15 +521,19 @@ def chat_messages(
     max_tokens: int = 256,
     reasoning_effort: str = "low",
     tools: list[dict[str, Any]] | None = None,
+    reasoning_budget: int | None = None,
 ) -> tuple[dict[str, Any], float]:
+    eff_low = reasoning_effort.strip().lower()
     payload: dict[str, Any] = {
         "messages": messages,
         "temperature": 0.0,
         "top_k": 1,
         "seed": 42,
         "max_tokens": max_tokens,
-        "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+        "reasoning_effort": eff_low,
     }
+    if reasoning_budget is not None:
+        payload["reasoning_budget_tokens"] = int(reasoning_budget)
     if tools is not None:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -527,9 +543,23 @@ def chat_messages(
     return res, dt_ms
 
 
+def extract_message_components(res: dict[str, Any]) -> dict[str, Any]:
+    """Separates final assistant `content` from internal `reasoning_content` (FIX-02)."""
+    choice0 = (res.get("choices") or [{}])[0]
+    msg = choice0.get("message") or {}
+    content = (msg.get("content") or "").strip()
+    reasoning = (msg.get("reasoning_content") or "").strip()
+    return {
+        "content": content,
+        "reasoning_content": reasoning,
+        "finish_reason": choice0.get("finish_reason"),
+        "reasoning_only": bool(not content and reasoning),
+    }
+
+
 def msg_text(res: dict[str, Any]) -> str:
-    msg = res["choices"][0]["message"]
-    return (msg.get("content") or msg.get("reasoning_content") or "").strip()
+    """Returns ONLY user-visible assistant `content` — NEVER substitutes `reasoning_content`."""
+    return extract_message_components(res)["content"]
 
 
 def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = False) -> dict[str, Any]:
@@ -539,13 +569,16 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
     p_det = "What is the exact sum of the first 10 prime numbers? Answer with the exact number and brief calculation."
     r1, dt1 = chat(base_url, p_det, max_tokens=180)
     r2, _ = chat(base_url, p_det, max_tokens=180)
-    out1, out2 = msg_text(r1), msg_text(r2)
+    c1, c2 = extract_message_components(r1), extract_message_components(r2)
+    out1, out2 = c1["content"], c2["content"]
     checks.append({
         "name": "deterministic_math_primes",
         "tier": "functional",
-        "passed": out1 == out2 and "129" in out1,
-        "exact_match": out1 == out2,
+        "passed": bool(out1) and (not c1["reasoning_only"]) and (not c2["reasoning_only"]) and out1 == out2 and "129" in out1,
+        "exact_match": bool(out1) and out1 == out2,
         "contains_129": "129" in out1,
+        "reasoning_only": c1["reasoning_only"] or c2["reasoning_only"],
+        "finish_reason": c1["finish_reason"],
         "latency_ms": round(dt1, 1),
         "timings": r1.get("timings", {}),
         "preview": out1[:180],
@@ -557,12 +590,15 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
         "RTX 4070 Ti SUPERとRTX 3060のメモリ帯域の違いがLLMのDecode速度に与える影響を、日本語で2文で分かりやすく説明してください。",
         max_tokens=220,
     )
-    out_ja = msg_text(r_ja)
+    c_ja = extract_message_components(r_ja)
+    out_ja = c_ja["content"]
     has_ja = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", out_ja))
     checks.append({
         "name": "japanese_technical_qa",
         "tier": "smoke",
-        "passed": has_ja and len(out_ja) >= 25,
+        "passed": (not c_ja["reasoning_only"]) and has_ja and len(out_ja) >= 25,
+        "reasoning_only": c_ja["reasoning_only"],
+        "finish_reason": c_ja["finish_reason"],
         "latency_ms": round(dt_ja, 1),
         "timings": r_ja.get("timings", {}),
         "preview": out_ja[:200],
@@ -574,18 +610,22 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
         'Return ONLY a valid JSON object (no markdown fences, no commentary) with keys "engine" (string "NINE-Core"), "gpus" (integer 2), and "vram_gb" (integer 28).',
         max_tokens=140,
     )
-    out_json = msg_text(r_json)
+    c_json = extract_message_components(r_json)
+    out_json = c_json["content"]
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", out_json.strip())
     json_ok = False
-    try:
-        parsed = json.loads(cleaned)
-        json_ok = (parsed.get("engine") == "NINE-Core" and parsed.get("gpus") == 2 and parsed.get("vram_gb") == 28)
-    except Exception:
-        pass
+    if out_json and not c_json["reasoning_only"]:
+        try:
+            parsed = json.loads(cleaned)
+            json_ok = (parsed.get("engine") == "NINE-Core" and parsed.get("gpus") == 2 and parsed.get("vram_gb") == 28)
+        except Exception:
+            pass
     checks.append({
         "name": "strict_json_generation",
         "tier": "functional",
         "passed": json_ok,
+        "reasoning_only": c_json["reasoning_only"],
+        "finish_reason": c_json["finish_reason"],
         "latency_ms": round(dt_json, 1),
         "timings": r_json.get("timings", {}),
         "preview": out_json[:180],
@@ -597,11 +637,14 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
         "Write ONLY a Python function `def fib(n: int) -> int:` returning the n-th Fibonacci number (fib(0)=0, fib(1)=1, fib(10)=55). No prose, just valid Python code.",
         max_tokens=200,
     )
-    py_res = validate_python_code(msg_text(r_py))
+    c_py = extract_message_components(r_py)
+    py_res = validate_python_code(c_py["content"])
     checks.append({
         "name": "python_codegen_ast",
         "tier": "functional",
-        "passed": py_res["functional_passed"],
+        "passed": (not c_py["reasoning_only"]) and bool(py_res["functional_passed"]),
+        "reasoning_only": c_py["reasoning_only"],
+        "finish_reason": c_py["finish_reason"],
         "details": py_res,
         "latency_ms": round(dt_py, 1),
         "timings": r_py.get("timings", {}),
@@ -615,18 +658,23 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
             "Write a concise C++20 function `float dot_product(std::span<const float> a, std::span<const float> b)` that returns the inner product. Code only.",
             max_tokens=220,
         )
-        cpp_res = validate_cpp20_code(msg_text(r_cpp))
+        c_cpp = extract_message_components(r_cpp)
+        cpp_res = validate_cpp20_code(c_cpp["content"])
         checks.append({
             "name": "cpp20_codegen_smoke",
             "tier": "smoke",
-            "passed": cpp_res["smoke_passed"],
+            "passed": (not c_cpp["reasoning_only"]) and bool(cpp_res["smoke_passed"]),
+            "reasoning_only": c_cpp["reasoning_only"],
+            "finish_reason": c_cpp["finish_reason"],
             "latency_ms": round(dt_cpp, 1),
             "preview": cpp_res["code_preview"],
         })
         checks.append({
             "name": "cpp20_codegen_functional",
             "tier": "functional",
-            "passed": cpp_res["functional_passed"],
+            "passed": (not c_cpp["reasoning_only"]) and bool(cpp_res["functional_passed"]),
+            "reasoning_only": c_cpp["reasoning_only"],
+            "finish_reason": c_cpp["finish_reason"],
             "details": cpp_res,
             "latency_ms": round(dt_cpp, 1),
         })
@@ -637,18 +685,23 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
             "Write a minimal parametric OpenSCAD script for a rectangular mounting plate (`width=40`, `depth=20`, `thickness=4`) with a centered M3 through-hole (`hole_d=3.4`). Code only.",
             max_tokens=220,
         )
-        scad_res = validate_openscad_code(msg_text(r_scad))
+        c_scad = extract_message_components(r_scad)
+        scad_res = validate_openscad_code(c_scad["content"])
         checks.append({
             "name": "openscad_codegen_smoke",
             "tier": "smoke",
-            "passed": scad_res["smoke_passed"],
+            "passed": (not c_scad["reasoning_only"]) and bool(scad_res["smoke_passed"]),
+            "reasoning_only": c_scad["reasoning_only"],
+            "finish_reason": c_scad["finish_reason"],
             "latency_ms": round(dt_scad, 1),
             "preview": scad_res["code_preview"],
         })
         checks.append({
             "name": "openscad_codegen_functional",
             "tier": "functional",
-            "passed": scad_res["functional_passed"],
+            "passed": (not c_scad["reasoning_only"]) and bool(scad_res["functional_passed"]),
+            "reasoning_only": c_scad["reasoning_only"],
+            "finish_reason": c_scad["finish_reason"],
             "details": scad_res,
             "latency_ms": round(dt_scad, 1),
         })
@@ -659,18 +712,23 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
             "Write ONLY a PowerShell one-liner (no explanation) to list all `.gguf` files under `D:\\AI\\LLM` sorted by size descending showing Name and Length.",
             max_tokens=320,
         )
-        ps_res = validate_powershell_code(msg_text(r_ps))
+        c_ps = extract_message_components(r_ps)
+        ps_res = validate_powershell_code(c_ps["content"])
         checks.append({
             "name": "powershell_codegen_smoke",
             "tier": "smoke",
-            "passed": ps_res["smoke_passed"],
+            "passed": (not c_ps["reasoning_only"]) and bool(ps_res["smoke_passed"]),
+            "reasoning_only": c_ps["reasoning_only"],
+            "finish_reason": c_ps["finish_reason"],
             "latency_ms": round(dt_ps, 1),
             "preview": ps_res["code_preview"],
         })
         checks.append({
             "name": "powershell_codegen_functional_ast",
             "tier": "functional",
-            "passed": ps_res["functional_passed"],
+            "passed": (not c_ps["reasoning_only"]) and bool(ps_res["functional_passed"]),
+            "reasoning_only": c_ps["reasoning_only"],
+            "finish_reason": c_ps["finish_reason"],
             "details": ps_res,
             "latency_ms": round(dt_ps, 1),
         })
@@ -719,11 +777,14 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
             'Output ONLY a JSON array of 3 concise step objects (keys "step", "action") to profile and optimize a multi-GPU LLM inference server.',
             max_tokens=220,
         )
-        ag_fmt = validate_agentic_action_array(msg_text(r_ag))
+        c_ag = extract_message_components(r_ag)
+        ag_fmt = validate_agentic_action_array(c_ag["content"])
         checks.append({
             "name": "agentic_action_array_format",
             "tier": "smoke",
-            "passed": ag_fmt["passed"],
+            "passed": (not c_ag["reasoning_only"]) and bool(ag_fmt["passed"]),
+            "reasoning_only": c_ag["reasoning_only"],
+            "finish_reason": c_ag["finish_reason"],
             "details": ag_fmt,
             "latency_ms": round(dt_ag, 1),
         })
@@ -758,13 +819,16 @@ def run_suite(base_url: str, needle_context_chars: int = 16000, quick: bool = Fa
         f"Read the log below and extract BOTH exact keys (ALPHA and BETA).\n\n{haystack}\n\nKeys:",
         max_tokens=120,
     )
-    out_niah = msg_text(r_niah)
-    has_a = "COBALT-7492-ORION" in out_niah
-    has_b = "TITAN-3819-VEGA" in out_niah
+    c_niah = extract_message_components(r_niah)
+    out_niah = c_niah["content"]
+    has_a = (not c_niah["reasoning_only"]) and ("COBALT-7492-ORION" in out_niah)
+    has_b = (not c_niah["reasoning_only"]) and ("TITAN-3819-VEGA" in out_niah)
     checks.append({
         "name": f"multi_needle_haystack_{needle_context_chars}chars",
         "tier": "functional",
         "passed": has_a and has_b,
+        "reasoning_only": c_niah["reasoning_only"],
+        "finish_reason": c_niah["finish_reason"],
         "found_alpha": has_a,
         "found_beta": has_b,
         "actual_prompt_tokens": (r_niah.get("timings") or {}).get("prompt_n"),

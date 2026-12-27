@@ -169,12 +169,14 @@ def evaluate_niah_response(
     target_prompt_tokens: int,
     actual_uncached_prompt_tokens: int | None,
     predicted_tokens: int | None,
+    reasoning_only: bool = False,
 ) -> dict[str, Any]:
-    early_ok = expected["early_key"] in response_text
-    mid_ok = expected["mid_key"] in response_text
-    late_ok = expected["late_key"] in response_text
-    updated_ok = (expected["updated_val"] in response_text) and (expected["stale_val"] not in response_text)
-    stale_confused = expected["stale_val"] in response_text
+    clean_text = "" if reasoning_only else response_text.strip()
+    early_ok = bool(clean_text) and (expected["early_key"] in clean_text)
+    mid_ok = bool(clean_text) and (expected["mid_key"] in clean_text)
+    late_ok = bool(clean_text) and (expected["late_key"] in clean_text)
+    updated_ok = bool(clean_text) and (expected["updated_val"] in clean_text) and (expected["stale_val"] not in clean_text)
+    stale_confused = bool(clean_text) and (expected["stale_val"] in clean_text)
 
     hits = sum(int(x) for x in (early_ok, mid_ok, late_ok, updated_ok))
     acc = round(hits / 4.0, 4)
@@ -193,12 +195,14 @@ def evaluate_niah_response(
         "late_ok": late_ok,
         "updated_vs_stale_ok": updated_ok,
         "stale_confused": stale_confused,
+        "reasoning_only": bool(reasoning_only),
+        "empty_content": not bool(clean_text),
         "accuracy": acc,
-        "all_passed": (hits == 4) and (not truncated),
+        "all_passed": bool(clean_text) and (not reasoning_only) and (hits == 4) and (not truncated),
         "actual_uncached_prompt_tokens": actual_uncached_prompt_tokens,
         "processed_tokens": processed_tokens,
         "truncated": truncated,
-        "response_preview": response_text[:240],
+        "response_preview": clean_text[:240],
     }
 
 
@@ -254,14 +258,20 @@ def run_staged_niah(
                 "seed": 42,
                 "max_tokens": max_tokens,
                 "cache_prompt": False,
-                "chat_template_kwargs": {"reasoning_effort": "low"},
+                "reasoning_effort": "low",
             },
             timeout=900.0,
         )
         dt_s = time.perf_counter() - ts
-        msg = res["choices"][0]["message"]
-        txt = (msg.get("content") or msg.get("reasoning_content") or "").strip()
-        return txt, (res.get("timings") or {}), dt_s
+        choice0 = (res.get("choices") or [{}])[0]
+        msg = choice0.get("message") or {}
+        # FIX-02: Never treat internal reasoning_content as final answer content!
+        content_txt = (msg.get("content") or "").strip()
+        reasoning_txt = (msg.get("reasoning_content") or "").strip()
+        tim = dict(res.get("timings") or {})
+        tim["reasoning_only"] = bool(not content_txt and reasoning_txt)
+        tim["finish_reason"] = choice0.get("finish_reason")
+        return content_txt, tim, dt_s
 
     load_cb = stage_loader or _default_loader
     q_cb = query_fn or _default_query
@@ -324,6 +334,7 @@ def run_staged_niah(
                     target_prompt_tokens=spec["target_prompt_tokens"],
                     actual_uncached_prompt_tokens=tim.get("prompt_n"),
                     predicted_tokens=tim.get("predicted_n"),
+                    reasoning_only=bool(tim.get("reasoning_only")),
                 )
                 ev["seed"] = sd
                 ev["elapsed_s"] = round(dt_s, 2)

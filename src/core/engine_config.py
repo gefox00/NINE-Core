@@ -35,6 +35,16 @@ VALID_SPLIT_MODES = {"layer", "tensor", "row", "none"}
 VALID_KV_TYPES = {"f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"}
 MOE_NAME_TAGS = ("moe", "-a3b", "-a4b", "a3b-", "a4b-", "mixtral", "gpt-oss")
 
+# Muse-Glimmer Jinja template maps reasoning_effort -> prompt-level "Reasoning strength: N."
+# (NOT a hard token limit; hard token budget is controlled independently via reasoning_budget / --reasoning-budget).
+MUSE_REASONING_STRENGTH_MAP: dict[str, int] = {
+    "low": 8,
+    "medium": 32,
+    "high": 256,
+    "xhigh": 512,
+}
+VALID_REASONING_EFFORTS = {"default", "none", "off", "low", "medium", "high", "xhigh"}
+
 OPERATING_PROFILES: dict[str, dict[str, Any]] = {
     "FAST_DECODE": {
         "description": "最大Decode速度優先（非対称Tensor Split 65:35 + DFlash-2 n=8 + MIRROR_LM_HEAD + Hybrid KV + P-Core固定）",
@@ -235,6 +245,214 @@ def is_glimmer_model_name(model_path: str) -> bool:
     return "muse-glimmer" in Path(model_path).name.lower()
 
 
+def _extract_reasoning_budget_field(req: dict[str, Any]) -> tuple[bool, int]:
+    """Extracts optional integer reasoning token budget (-1 unrestricted, 0 immediate end, >0 cap)."""
+    budget_keys = [k for k in ("reasoning_budget", "reasoning_budget_tokens", "thinking_budget_tokens") if k in req and req[k] is not None]
+    if not budget_keys:
+        return False, -1
+    vals: list[int] = []
+    for k in budget_keys:
+        vals.append(_require_int(req[k], k, min_val=-1, max_val=2_097_152))
+    if len(set(vals)) > 1:
+        raise ConfigValidationError(
+            f"Conflicting reasoning budget values across {budget_keys}: {vals}",
+            field="reasoning_budget",
+        )
+    return True, vals[0]
+
+
+def normalize_reasoning_controls(
+    *,
+    raw_effort: Any,
+    budget_explicit: bool,
+    raw_budget: int,
+    is_glimmer: bool,
+) -> dict[str, Any]:
+    """Separates prompt-level Reasoning strength (`reasoning_effort`) from sampler token budget (`reasoning_budget`).
+
+    For Muse-Glimmer:
+      - `low`/`medium`/`high`/`xhigh` set prompt `Reasoning strength: 8/32/256/512.` without forcing a token cap.
+      - `none`/`off` cannot be passed verbatim into Muse's Jinja template (which only accepts low..xhigh and
+        otherwise raises an exception, while upstream server-common.cpp erases `none`/`off` causing Jinja's
+        `default('xhigh', true)` to invert `none` into strength 512!). We therefore map template kwarg
+        `reasoning_effort` to `'low'` (minimum strength 8) paired with hard sampler `effective_reasoning_budget=0`.
+    """
+    if raw_effort is None:
+        effort = "default"
+    else:
+        effort = _require_str(raw_effort, "reasoning_effort").strip().lower()
+        if not effort:
+            raise ConfigValidationError("Field 'reasoning_effort' must not be empty", field="reasoning_effort")
+        if effort not in VALID_REASONING_EFFORTS:
+            raise ConfigValidationError(
+                f"Invalid reasoning_effort '{raw_effort}'. Valid: {sorted(VALID_REASONING_EFFORTS)}",
+                field="reasoning_effort",
+            )
+
+    if effort in ("none", "off"):
+        if budget_explicit and raw_budget > 0:
+            raise ConfigValidationError(
+                f"reasoning_effort='{effort}' disables reasoning and conflicts with reasoning_budget={raw_budget} (> 0)",
+                field="reasoning_budget",
+            )
+        template_effort = "low" if is_glimmer else effort
+        effective_budget = 0
+        strength = 0
+        template_strength = MUSE_REASONING_STRENGTH_MAP["low"] if is_glimmer else None
+    elif effort == "default":
+        template_effort = ""
+        effective_budget = raw_budget if budget_explicit else -1
+        strength = (
+            0
+            if (budget_explicit and raw_budget == 0)
+            else (MUSE_REASONING_STRENGTH_MAP["xhigh"] if is_glimmer else None)
+        )
+        template_strength = MUSE_REASONING_STRENGTH_MAP["xhigh"] if is_glimmer else None
+    else:
+        template_effort = effort
+        effective_budget = raw_budget if budget_explicit else -1
+        strength = MUSE_REASONING_STRENGTH_MAP[effort] if is_glimmer else None
+        template_strength = strength
+
+    return {
+        "reasoning_effort": effort,
+        "template_reasoning_effort": template_effort,
+        "reasoning_strength": strength,
+        "template_reasoning_strength": template_strength,
+        "reasoning_budget": raw_budget if budget_explicit else -1,
+        "effective_reasoning_budget": effective_budget,
+        "reasoning_disabled": effort in ("none", "off") or (budget_explicit and raw_budget == 0),
+    }
+
+
+def _extract_enable_thinking_field(
+    payload: dict[str, Any],
+    ctk_raw: dict[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Extracts optional `enable_thinking` boolean from top-level or `chat_template_kwargs`."""
+    has_top = "enable_thinking" in payload and payload["enable_thinking"] is not None
+    has_kw = isinstance(ctk_raw, dict) and ("enable_thinking" in ctk_raw and ctk_raw["enable_thinking"] is not None)
+    if not has_top and not has_kw:
+        return False, True
+    top_v = _require_bool(payload["enable_thinking"], "enable_thinking") if has_top else None
+    kw_v = _require_bool(ctk_raw["enable_thinking"], "chat_template_kwargs.enable_thinking") if has_kw and ctk_raw else None
+    if has_top and has_kw and top_v != kw_v:
+        raise ConfigValidationError(
+            f"Conflicting enable_thinking ({top_v}) vs chat_template_kwargs.enable_thinking ({kw_v})",
+            field="enable_thinking",
+        )
+    return True, bool(top_v if has_top else kw_v)
+
+
+def normalize_chat_completion_payload(
+    payload: dict[str, Any],
+    *,
+    is_glimmer: bool,
+) -> dict[str, Any]:
+    """Normalizes OpenAI `/v1/chat/completions` reasoning strength, budget, and alias fields before proxying."""
+    if not isinstance(payload, dict):
+        raise ConfigValidationError("Chat completion payload must be a JSON object")
+
+    ctk_raw = payload.get("chat_template_kwargs")
+    if ctk_raw is not None and not isinstance(ctk_raw, dict):
+        raise ConfigValidationError("Field 'chat_template_kwargs' must be a JSON object", field="chat_template_kwargs")
+
+    top_effort = payload.get("reasoning_effort")
+    kw_effort = ctk_raw.get("reasoning_effort") if isinstance(ctk_raw, dict) else None
+    et_explicit, et_val = _extract_enable_thinking_field(payload, ctk_raw)
+    budget_explicit, raw_budget = _extract_reasoning_budget_field(payload)
+
+    if top_effort is None and kw_effort is None and (not et_explicit) and (not budget_explicit):
+        return payload
+
+    if top_effort is not None and kw_effort is not None:
+        s_top = _require_str(top_effort, "reasoning_effort").strip().lower()
+        s_kw = _require_str(kw_effort, "chat_template_kwargs.reasoning_effort").strip().lower()
+        if s_top != s_kw:
+            raise ConfigValidationError(
+                f"Conflicting reasoning_effort ('{top_effort}') vs chat_template_kwargs.reasoning_effort ('{kw_effort}')",
+                field="reasoning_effort",
+            )
+    chosen_effort = top_effort if top_effort is not None else kw_effort
+
+    if et_explicit:
+        if not et_val:
+            if chosen_effort is not None:
+                s_eff = _require_str(chosen_effort, "reasoning_effort").strip().lower()
+                if s_eff not in ("none", "off", "default"):
+                    raise ConfigValidationError(
+                        f"enable_thinking=false conflicts with reasoning_effort='{chosen_effort}'",
+                        field="enable_thinking",
+                    )
+                chosen_effort = s_eff if s_eff in ("none", "off") else "off"
+            else:
+                chosen_effort = "off"
+            if budget_explicit and raw_budget > 0:
+                raise ConfigValidationError(
+                    f"enable_thinking=false conflicts with positive reasoning_budget={raw_budget}",
+                    field="reasoning_budget",
+                )
+        else:
+            if chosen_effort is not None:
+                s_eff = _require_str(chosen_effort, "reasoning_effort").strip().lower()
+                if s_eff in ("none", "off"):
+                    raise ConfigValidationError(
+                        f"enable_thinking=true conflicts with reasoning_effort='{chosen_effort}'",
+                        field="enable_thinking",
+                    )
+
+    norm = normalize_reasoning_controls(
+        raw_effort=chosen_effort,
+        budget_explicit=budget_explicit,
+        raw_budget=raw_budget,
+        is_glimmer=is_glimmer,
+    )
+
+    out = dict(payload)
+    # Strip non-canonical alias fields so upstream receives one unambiguous contract
+    out.pop("reasoning_budget", None)
+    out.pop("thinking_budget_tokens", None)
+    out.pop("enable_thinking", None)
+    ctk = dict(ctk_raw) if isinstance(ctk_raw, dict) else {}
+
+    eff = norm["reasoning_effort"]
+    if eff in ("none", "off"):
+        if is_glimmer:
+            out["reasoning_effort"] = "low"
+            ctk["reasoning_effort"] = "low"
+            ctk.pop("enable_thinking", None)
+        else:
+            out["reasoning_effort"] = eff
+            ctk.pop("reasoning_effort", None)
+            ctk["enable_thinking"] = False
+        out["reasoning_budget_tokens"] = 0
+    elif eff in ("low", "medium", "high", "xhigh"):
+        out["reasoning_effort"] = eff
+        ctk["reasoning_effort"] = eff
+        if is_glimmer:
+            ctk.pop("enable_thinking", None)
+        elif et_explicit:
+            ctk["enable_thinking"] = bool(et_val)
+        if budget_explicit:
+            out["reasoning_budget_tokens"] = norm["effective_reasoning_budget"]
+    else:
+        # effort == "default" (caller supplied budget only, enable_thinking=True only, or "default")
+        out.pop("reasoning_effort", None)
+        ctk.pop("reasoning_effort", None)
+        if is_glimmer:
+            ctk.pop("enable_thinking", None)
+        elif et_explicit:
+            ctk["enable_thinking"] = bool(et_val)
+        if budget_explicit:
+            out["reasoning_budget_tokens"] = norm["effective_reasoning_budget"]
+
+    if ctk:
+        out["chat_template_kwargs"] = ctk
+    else:
+        out.pop("chat_template_kwargs", None)
+    return out
+
+
 def resolve_engine_config(
     req: dict[str, Any],
     *,
@@ -375,6 +593,26 @@ def resolve_engine_config(
 
     main_gpu = _require_int(req["main_gpu"], "main_gpu", min_val=0, max_val=8) if "main_gpu" in req and req["main_gpu"] is not None else 0
     cache_prompt = _require_bool(req["cache_prompt"], "cache_prompt") if "cache_prompt" in req and req["cache_prompt"] is not None else True
+
+    # Separated Reasoning Strength (`reasoning_effort`) vs Reasoning Token Budget (`reasoning_budget`)
+    is_glimmer = is_glimmer_model_name(model_path)
+    budget_explicit, raw_reasoning_budget = _extract_reasoning_budget_field(req)
+    reasoning_norm = normalize_reasoning_controls(
+        raw_effort=req.get("reasoning_effort"),
+        budget_explicit=budget_explicit,
+        raw_budget=raw_reasoning_budget,
+        is_glimmer=is_glimmer,
+    )
+    if is_glimmer and reasoning_norm["reasoning_effort"] in ("none", "off"):
+        adjustments.append({
+            "field": "reasoning_effort/reasoning_budget",
+            "requested": reasoning_norm["reasoning_effort"],
+            "effective": "template_reasoning_effort=low + reasoning_budget=0",
+            "reason": (
+                "muse_jinja_none_off_compat (Muse Jinja rejects 'none'/'off' and defaults erased kwarg to "
+                "'xhigh'=512; mapped to minimum template strength 'low'=8 with hard sampler budget=0)"
+            ),
+        })
 
     # Validate EXPLICIT draft_model / mmproj files strictly (never silently fall back!)
     if validate_paths and draft_model_explicit and not Path(draft_model).exists():
@@ -536,6 +774,12 @@ def resolve_engine_config(
         "use_g256": use_g256,
         "mirror_lm_head": eff_mirror,
         "cache_prompt": cache_prompt,
+        "reasoning_effort": reasoning_norm["reasoning_effort"],
+        "template_reasoning_effort": reasoning_norm["template_reasoning_effort"],
+        "reasoning_strength": reasoning_norm["reasoning_strength"],
+        "reasoning_budget": reasoning_norm["reasoning_budget"],
+        "effective_reasoning_budget": reasoning_norm["effective_reasoning_budget"],
+        "reasoning_disabled": reasoning_norm["reasoning_disabled"],
         "is_patched": is_patched,
         "env_flags": env_flags,
         "adjustments": adjustments,
@@ -599,6 +843,14 @@ def build_engine_launch_spec(
     if resolved.get("use_vision") and resolved.get("mmproj"):
         cmd += ["--mmproj", resolved["mmproj"], "--image-max-tokens", "4096"]
 
+    tmpl_effort = str(resolved.get("template_reasoning_effort") or "").strip()
+    if tmpl_effort:
+        cmd += ["--reasoning-effort", tmpl_effort]
+
+    eff_rbudget = int(resolved.get("effective_reasoning_budget", -1))
+    if eff_rbudget >= 0:
+        cmd += ["--reasoning-budget", str(eff_rbudget)]
+
     # Explicit env flags (always set explicitly so inherited parent env vars NEVER leak!)
     env_flags: dict[str, str] = {
         "NINE_CORE_G256": "1" if resolved.get("use_g256") else "0",
@@ -632,6 +884,8 @@ def effective_config_fingerprint(
         "draft_dev": resolved.get("draft_dev", ""),
         "use_vision": bool(resolved["use_vision"]),
         "mmproj": str(Path(resolved["mmproj"])).lower() if resolved.get("mmproj") else "",
+        "template_reasoning_effort": str(resolved.get("template_reasoning_effort") or ""),
+        "effective_reasoning_budget": int(resolved.get("effective_reasoning_budget", -1)),
         "env_flags": dict(sorted(env_flags.items())),
     }
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")

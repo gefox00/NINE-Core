@@ -95,21 +95,33 @@ REALWORLD_WORKLOADS: list[dict[str, Any]] = [
 ]
 
 
-def evaluate_task_output(task: str, text: str) -> tuple[bool, dict[str, Any]]:
+def evaluate_task_output(
+    task: str,
+    text: str,
+    *,
+    reasoning_only: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    stripped = text.strip()
+    if reasoning_only or not stripped:
+        reason = "reasoning_only_empty_content" if reasoning_only else "empty_content"
+        return False, {"passed": False, "reasoning_only": bool(reasoning_only), "failure_reason": reason}
     if task == "ja_tech":
-        has_ja = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", text))
-        ok = has_ja and len(text.strip()) >= 40
-        return ok, {"tier": "smoke", "has_ja": has_ja, "chars": len(text.strip())}
+        has_ja = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", stripped))
+        ok = has_ja and len(stripped) >= 40
+        return ok, {"tier": "smoke", "passed": ok, "reasoning_only": False, "has_ja": has_ja, "chars": len(stripped)}
     if task == "python_code":
-        r = validate_python_code(text)
-        return bool(r["functional_passed"]), {"tier": "functional", **r}
+        r = validate_python_code(stripped)
+        ok = bool(r["functional_passed"])
+        return ok, {"tier": "functional", "passed": ok, "reasoning_only": False, **r}
     if task == "cpp20_code":
-        r = validate_cpp20_code(text)
-        return bool(r["functional_passed"]), {"tier": "functional", **r}
+        r = validate_cpp20_code(stripped)
+        ok = bool(r["functional_passed"])
+        return ok, {"tier": "functional", "passed": ok, "reasoning_only": False, **r}
     if task == "openscad_edit":
-        r = validate_openscad_code(text)
-        return bool(r["functional_passed"]), {"tier": "functional", **r}
-    return bool(text.strip()), {"tier": "smoke"}
+        r = validate_openscad_code(stripped)
+        ok = bool(r["functional_passed"])
+        return ok, {"tier": "functional", "passed": ok, "reasoning_only": False, **r}
+    return bool(stripped), {"tier": "smoke", "passed": bool(stripped), "reasoning_only": False}
 
 
 def aggregate_realworld_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
@@ -174,8 +186,10 @@ def run_chat_stream(
     max_tokens: int = 256,
     reasoning_effort: str = "low",
     cache_prompt: bool = False,
+    reasoning_budget: int | None = None,
 ) -> dict[str, Any]:
-    payload = {
+    eff_low = reasoning_effort.strip().lower()
+    payload: dict[str, Any] = {
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.0,
         "top_k": 1,
@@ -184,8 +198,10 @@ def run_chat_stream(
         "stream": True,
         "stream_options": {"include_usage": True},
         "cache_prompt": cache_prompt,
-        "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+        "reasoning_effort": eff_low,
     }
+    if reasoning_budget is not None:
+        payload["reasoning_budget_tokens"] = int(reasoning_budget)
     req = urllib.request.Request(
         f"{base_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -198,6 +214,7 @@ def run_chat_stream(
     chunks_seen = 0
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
+    finish_reason: str | None = None
 
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
@@ -210,6 +227,9 @@ def run_chat_stream(
             obj = json.loads(body)
             choices = obj.get("choices") or []
             if choices:
+                fr = choices[0].get("finish_reason")
+                if fr is not None:
+                    finish_reason = str(fr)
                 delta = choices[0].get("delta") or {}
                 c_tok = delta.get("content") or ""
                 r_tok = delta.get("reasoning_content") or ""
@@ -236,7 +256,11 @@ def run_chat_stream(
     prompt_tps = float(timings.get("prompt_per_second", (prompt_n / (prompt_ms / 1000.0)) if prompt_ms > 0 else 0.0))
     draft_n = int(timings.get("draft_n", 0))
     draft_acc = int(timings.get("draft_n_accepted", 0))
-    full_text = ("".join(content_parts) or "".join(reasoning_parts)).strip()
+    # FIX-02: Never fall back to internal reasoning_parts when assistant content is empty!
+    content_text = "".join(content_parts).strip()
+    reasoning_text = "".join(reasoning_parts).strip()
+    reasoning_only = bool(not content_text and reasoning_text)
+    full_text = content_text
     return {
         "observation_point": "client_stream",
         "prompt_n": prompt_n,
@@ -250,6 +274,9 @@ def run_chat_stream(
         "draft_n": draft_n,
         "draft_n_accepted": draft_acc,
         "draft_acceptance_rate": round(draft_acc / draft_n, 4) if draft_n > 0 else None,
+        "finish_reason": finish_reason,
+        "reasoning_only": reasoning_only,
+        "reasoning_chars": len(reasoning_text),
         "full_text": full_text,
         "preview": full_text[:160],
     }
@@ -417,7 +444,11 @@ def main() -> int:
                     }
                 else:
                     r = run_chat_stream(base_url, item["prompt"], max_tokens=args.max_tokens, cache_prompt=False)
-                    ok_val, val_meta = evaluate_task_output(tag, r.pop("full_text", ""))
+                    ok_val, val_meta = evaluate_task_output(
+                        tag,
+                        r.pop("full_text", ""),
+                        reasoning_only=bool(r.get("reasoning_only")),
+                    )
                     row = {
                         "round": rnd,
                         "task": tag,

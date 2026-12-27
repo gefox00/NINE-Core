@@ -63,11 +63,15 @@ from core.engine_config import (  # noqa: E402
     DEFAULT_DFLASH,
     DEFAULT_MMPROJ,
     DEFAULT_MODEL,
+    MUSE_REASONING_STRENGTH_MAP,
     OPERATING_PROFILES,
     PROFILES_DIR,
+    VALID_REASONING_EFFORTS,
     ConfigValidationError,
     build_engine_launch_spec,
     effective_config_fingerprint,
+    is_glimmer_model_name,
+    normalize_chat_completion_payload,
     resolve_engine_config,
 )
 from core.file_intel import (  # noqa: E402
@@ -515,7 +519,12 @@ class NineCoreEngineManager:
         self.kv_cache_invalidated: bool = False
         self.auto_switch_enabled: bool = False
 
-        # Unified management job coordination (load / load_async / unload / autotune)
+        # Unified management job coordination (load / load_async / unload / autotune / shutdown)
+        self._shutdown_lock = threading.Lock()
+        self._shutting_down: bool = False
+        self._shutdown_complete: bool = False
+        self._spawning_procs: set[subprocess.Popen] = set()
+        self._quality_proc: subprocess.Popen | None = None
         self._active_job: dict[str, Any] | None = None
         self._job_gen: int = 0
         self._inflight_requests: int = 0
@@ -536,9 +545,30 @@ class NineCoreEngineManager:
 
     # ---------- In-Flight Inference & Unified Management Reservation ----------
 
+    @property
+    def is_shutting_down(self) -> bool:
+        with self._state_lock:
+            return self._shutting_down
+
+    def get_active_model_path(self) -> str:
+        with self._state_lock:
+            return str(self.active_config.get("model") or self.default_model or "")
+
+    def mark_shutting_down(self) -> None:
+        """Latches terminal shutdown fence, invalidates in-flight job generations, and wakes drain waiters."""
+        with self._inflight_cv:
+            self._shutting_down = True
+            self._job_gen += 1
+            self._draining = True
+            if self.state != "unloaded":
+                self.state = "shutting_down"
+            self._inflight_cv.notify_all()
+
     def try_begin_inference(self) -> tuple[bool, int, str]:
         """Atomically checks readiness & reserves an in-flight inference slot."""
         with self._state_lock:
+            if self._shutting_down:
+                return False, 503, "NINE-Core engine is shutting down"
             if self._active_job is not None or self._draining:
                 job_kind = self._active_job["kind"] if self._active_job else "draining"
                 return False, 503, f"NINE-Core engine is busy with management operation ({job_kind}); retry shortly"
@@ -558,6 +588,11 @@ class NineCoreEngineManager:
 
     def _reserve_mgmt_job(self, kind: str, target: dict[str, Any] | None = None) -> int:
         with self._state_lock:
+            if self._shutting_down:
+                raise ManagementConflictError(
+                    f"Cannot start management job '{kind}': NINE-Core is shutting down",
+                    details={"shutting_down": True, "inflight_requests": self._inflight_requests},
+                )
             if self._active_job is not None:
                 raise ManagementConflictError(
                     f"Another management job is already running: {self._active_job['kind']} (gen={self._active_job['gen']})",
@@ -582,18 +617,29 @@ class NineCoreEngineManager:
                 if self._active_job["kind"] == "autotune":
                     self.autotune_running = False
                 self._active_job = None
-            self._draining = False
+            if not self._shutting_down:
+                self._draining = False
             self._inflight_cv.notify_all()
 
     def _wait_for_inflight_drain(self, timeout_s: float, *, fail_if_busy: bool = False) -> None:
         deadline = time.monotonic() + max(0.0, timeout_s)
         with self._inflight_cv:
+            if self._shutting_down:
+                raise ManagementConflictError(
+                    "Aborted drain: NINE-Core is shutting down",
+                    details={"shutting_down": True, "inflight_requests": self._inflight_requests},
+                )
             if fail_if_busy and self._inflight_requests > 0:
                 raise ManagementConflictError(
                     f"Engine has {self._inflight_requests} in-flight inference request(s); retry later or allow drain",
                     details={"inflight_requests": self._inflight_requests},
                 )
             while self._inflight_requests > 0:
+                if self._shutting_down:
+                    raise ManagementConflictError(
+                        "Aborted drain: NINE-Core is shutting down",
+                        details={"shutting_down": True, "inflight_requests": self._inflight_requests},
+                    )
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise ManagementConflictError(
@@ -774,7 +820,19 @@ class NineCoreEngineManager:
             time.sleep(self.unload_settle_s)
         return stopped
 
-    def _spawn_and_wait_ready(self, plan: dict[str, Any]) -> tuple[subprocess.Popen, Any, bool, float]:
+    def _spawn_and_wait_ready(
+        self,
+        plan: dict[str, Any],
+        *,
+        expected_gen: int | None = None,
+    ) -> tuple[subprocess.Popen, Any, bool, float]:
+        with self._state_lock:
+            if self._shutting_down or (expected_gen is not None and self._job_gen != expected_gen):
+                raise ManagementConflictError(
+                    "Engine spawn aborted: superseded or shutting down",
+                    details={"shutting_down": self._shutting_down},
+                )
+
         exe: Path = plan["exe"]
         resolved: dict[str, Any] = plan["resolved"]
         cmd: list[str] = plan["cmd"]
@@ -789,32 +847,65 @@ class NineCoreEngineManager:
         env.update(env_flags)
 
         t0 = time.perf_counter()
-        proc = self._popen_factory(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+        try:
+            proc = self._popen_factory(cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env)
+        except BaseException:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+            raise
+
+        abort_immediately = False
         with self._state_lock:
             self.start_count += 1
-        affinity_applied = apply_p_core_affinity(proc.pid, resolved["p_core_mask_hex"])
+            if self._shutting_down or (expected_gen is not None and self._job_gen != expected_gen):
+                abort_immediately = True
+            else:
+                self._spawning_procs.add(proc)
 
-        deadline = time.monotonic() + self.load_timeout_s
-        ready = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                try:
-                    log_fh.close()
-                except Exception:
-                    pass
-                raise RuntimeError(f"Native engine exited during load (code {proc.returncode}); see {log_path}")
-            if self._probe_backend_health(timeout_s=2.0):
-                ready = True
-                break
-            time.sleep(0.15)
-
-        if not ready:
+        if abort_immediately:
             _terminate_proc(proc, wait_s=5.0)
             try:
                 log_fh.close()
             except Exception:
                 pass
-            raise TimeoutError(f"Native engine timed out waiting for /health after {self.load_timeout_s:.0f}s")
+            raise ManagementConflictError(
+                "Engine spawn aborted immediately due to shutdown or newer management job",
+                details={"shutting_down": self.is_shutting_down},
+            )
+
+        affinity_applied = apply_p_core_affinity(proc.pid, resolved["p_core_mask_hex"])
+
+        deadline = time.monotonic() + self.load_timeout_s
+        ready = False
+        try:
+            while time.monotonic() < deadline:
+                with self._state_lock:
+                    cancelled = self._shutting_down or (expected_gen is not None and self._job_gen != expected_gen)
+                if cancelled:
+                    raise ManagementConflictError(
+                        "Engine load cancelled during health wait due to shutdown or newer management job",
+                        details={"shutting_down": self.is_shutting_down},
+                    )
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Native engine exited during load (code {proc.returncode}); see {log_path}")
+                if self._probe_backend_health(timeout_s=2.0):
+                    ready = True
+                    break
+                time.sleep(0.08)
+
+            if not ready:
+                raise TimeoutError(f"Native engine timed out waiting for /health after {self.load_timeout_s:.0f}s")
+        except BaseException:
+            with self._state_lock:
+                self._spawning_procs.discard(proc)
+            _terminate_proc(proc, wait_s=5.0)
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+            raise
 
         elapsed_s = round(time.perf_counter() - t0, 3)
         return proc, log_fh, affinity_applied, elapsed_s
@@ -851,6 +942,11 @@ class NineCoreEngineManager:
             "mmproj": resolved["mmproj"],
             "use_g256": resolved["use_g256"],
             "mirror_lm_head": resolved["mirror_lm_head"],
+            "reasoning_effort": resolved.get("reasoning_effort", "default"),
+            "template_reasoning_effort": resolved.get("template_reasoning_effort", ""),
+            "reasoning_strength": resolved.get("reasoning_strength"),
+            "reasoning_budget": resolved.get("reasoning_budget", -1),
+            "effective_reasoning_budget": resolved.get("effective_reasoning_budget", -1),
             "split_mode": resolved["split_mode"],
             "tensor_split": resolved["tensor_split"],
             "tensor_overrides": resolved["tensor_overrides"],
@@ -874,8 +970,11 @@ class NineCoreEngineManager:
             self._wait_for_inflight_drain(drain_timeout_s, fail_if_busy=fail_if_busy)
 
             with self._state_lock:
-                if self._active_job is None or self._active_job["gen"] != gen:
-                    raise ManagementConflictError("Stale load job superseded before execution")
+                if self._shutting_down or self._active_job is None or self._active_job["gen"] != gen:
+                    raise ManagementConflictError(
+                        "Stale or shutting-down load job aborted before execution",
+                        details={"shutting_down": self._shutting_down},
+                    )
                 prev_was_ready = (
                     self.state == "ready"
                     and self.proc is not None
@@ -910,8 +1009,18 @@ class NineCoreEngineManager:
                 self._active_fingerprint = None
 
             try:
-                proc, log_fh, affinity_applied, load_s = self._spawn_and_wait_ready(plan)
+                proc, log_fh, affinity_applied, load_s = self._spawn_and_wait_ready(plan, expected_gen=gen)
             except Exception as load_exc:
+                with self._state_lock:
+                    skip_rollback = self._shutting_down or self._job_gen != gen
+                if skip_rollback:
+                    if isinstance(load_exc, ManagementConflictError):
+                        raise
+                    raise ManagementConflictError(
+                        f"Load aborted due to shutdown or newer management job: {load_exc}",
+                        details={"shutting_down": self.is_shutting_down},
+                    ) from load_exc
+
                 rollback_info: dict[str, Any] = {
                     "attempted": False,
                     "succeeded": False,
@@ -927,9 +1036,11 @@ class NineCoreEngineManager:
                     rollback_info["target_profile"] = prev_plan["resolved"]["profile"]
                     rollback_info["target_model"] = prev_plan["resolved"]["model_name"]
                     try:
-                        rb_proc, rb_log, rb_aff, rb_s = self._spawn_and_wait_ready(prev_plan)
+                        rb_proc, rb_log, rb_aff, rb_s = self._spawn_and_wait_ready(prev_plan, expected_gen=gen)
+                        stale_rb = False
                         with self._state_lock:
-                            if self._job_gen == gen:
+                            self._spawning_procs.discard(rb_proc)
+                            if (not self._shutting_down) and self._job_gen == gen:
                                 self.proc = rb_proc
                                 self.log_fh = rb_log
                                 self.state = "ready"
@@ -944,18 +1055,26 @@ class NineCoreEngineManager:
                                 self.last_error = f"Load failed ({load_exc}); rolled back to previous config"
                                 rollback_info["succeeded"] = True
                                 self.last_rollback = rollback_info
+                            else:
+                                stale_rb = True
+                        if stale_rb:
+                            _terminate_proc(rb_proc, wait_s=5.0)
+                            try:
+                                rb_log.close()
+                            except Exception:
+                                pass
                     except Exception as rb_exc:
                         rollback_info["succeeded"] = False
                         rollback_info["error"] = str(rb_exc)
                         with self._state_lock:
-                            if self._job_gen == gen:
+                            if (not self._shutting_down) and self._job_gen == gen:
                                 self.state = "error"
                                 self.loading_target = {}
                                 self.last_error = f"Load failed ({load_exc}); rollback also failed ({rb_exc})"
                                 self.last_rollback = rollback_info
                 else:
                     with self._state_lock:
-                        if self._job_gen == gen:
+                        if (not self._shutting_down) and self._job_gen == gen:
                             self.state = "error"
                             self.loading_target = {}
                             self.last_error = str(load_exc)
@@ -965,8 +1084,9 @@ class NineCoreEngineManager:
             switch_cost_s = round(time.perf_counter() - t_switch0, 3)
             stale = False
             with self._state_lock:
-                # Generation guard: never let a stale job overwrite newer state
-                if self._job_gen != gen:
+                self._spawning_procs.discard(proc)
+                # Generation + shutdown guard: never let a stale/shutting-down job overwrite state or leak proc
+                if self._shutting_down or self._job_gen != gen:
                     stale = True
                 else:
                     self.proc = proc
@@ -990,7 +1110,10 @@ class NineCoreEngineManager:
                     log_fh.close()
                 except Exception:
                     pass
-                raise ManagementConflictError("Stale load completion discarded due to newer management job")
+                raise ManagementConflictError(
+                    "Stale load completion discarded due to shutdown or newer management job",
+                    details={"shutting_down": self.is_shutting_down},
+                )
 
             st = self.get_status()
             st["restarted"] = True
@@ -1000,7 +1123,7 @@ class NineCoreEngineManager:
             return st
         finally:
             with self._state_lock:
-                if self.state == "ready":
+                if self.state in ("ready", "unloaded"):
                     self.loading_target = {}
             self._release_mgmt_job(gen)
 
@@ -1008,6 +1131,11 @@ class NineCoreEngineManager:
         """Synchronously validates, resolves, reserves, drains, and switches the native engine."""
         if not isinstance(req, dict):
             raise ConfigValidationError("Request payload must be a JSON object")
+        if self.is_shutting_down:
+            raise ManagementConflictError(
+                "Cannot load engine: NINE-Core is shutting down",
+                details={"shutting_down": True},
+            )
         drain_timeout_s = _opt_float_field(req, "drain_timeout_s", self.default_drain_timeout_s, min_val=0.0)
         fail_if_busy = _opt_bool_field(req, "fail_if_busy", False)
         force_restart = _opt_bool_field(req, "force_restart", False)
@@ -1019,7 +1147,8 @@ class NineCoreEngineManager:
         if plan["identical_to_active"] and not force_restart:
             with self._state_lock:
                 if (
-                    self._active_job is None
+                    (not self._shutting_down)
+                    and self._active_job is None
                     and self.state == "ready"
                     and self._active_fingerprint == plan["fingerprint"]
                 ):
@@ -1055,6 +1184,11 @@ class NineCoreEngineManager:
         """Validates synchronously (4xx on error) and reserves job BEFORE spawning background thread."""
         if not isinstance(req, dict):
             raise ConfigValidationError("Request payload must be a JSON object")
+        if self.is_shutting_down:
+            raise ManagementConflictError(
+                "Cannot load engine: NINE-Core is shutting down",
+                details={"shutting_down": True},
+            )
         drain_timeout_s = _opt_float_field(req, "drain_timeout_s", self.default_drain_timeout_s, min_val=0.0)
         fail_if_busy = _opt_bool_field(req, "fail_if_busy", False)
         force_restart = _opt_bool_field(req, "force_restart", False)
@@ -1063,7 +1197,8 @@ class NineCoreEngineManager:
         if plan["identical_to_active"] and not force_restart:
             with self._state_lock:
                 if (
-                    self._active_job is None
+                    (not self._shutting_down)
+                    and self._active_job is None
                     and self.state == "ready"
                     and self._active_fingerprint == plan["fingerprint"]
                 ):
@@ -1102,10 +1237,10 @@ class NineCoreEngineManager:
                 )
             except Exception as exc:
                 with self._state_lock:
-                    if self._job_gen == gen and self.state != "ready":
+                    if (not self._shutting_down) and self._job_gen == gen and self.state != "ready":
                         self.state = "error"
                         self.last_error = str(exc)
-                    elif self._job_gen == gen:
+                    elif (not self._shutting_down) and self._job_gen == gen:
                         self.last_error = str(exc)
 
         threading.Thread(target=_bg, name=f"nine-loader-{gen}", daemon=True).start()
@@ -1146,6 +1281,11 @@ class NineCoreEngineManager:
         """Reserves unified management lock BEFORE starting autotune, restores prior state on exit."""
         if not isinstance(req, dict):
             raise ConfigValidationError("Autotune payload must be a JSON object")
+        if self.is_shutting_down:
+            raise ManagementConflictError(
+                "Cannot start autotune: NINE-Core is shutting down",
+                details={"shutting_down": True},
+            )
 
         if "profile" in req and req["profile"] is not None:
             if not isinstance(req["profile"], str) or not req["profile"].strip():
@@ -1216,10 +1356,13 @@ class NineCoreEngineManager:
                 "restored": False,
                 "error": None,
             }
+            status_obj: dict[str, Any] = {"status": "cancelled", "error": "shutting_down"}
             try:
                 # Release VRAM before running exclusive autotuner
                 self._stop_current_process_unlocked()
                 with self._state_lock:
+                    if self._shutting_down or self._job_gen != gen:
+                        return
                     self.state = "autotuning"
                     self.active_config = {}
                     self._active_resolved = {}
@@ -1238,8 +1381,16 @@ class NineCoreEngineManager:
                         cmd += ["--time-budget-s", str(float(req["time_budget_s"]))]
 
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+                abort_tune = False
                 with self._state_lock:
-                    self._autotune_proc = proc
+                    if self._shutting_down or self._job_gen != gen:
+                        abort_tune = True
+                    else:
+                        self._autotune_proc = proc
+                if abort_tune:
+                    _terminate_proc(proc, wait_s=5.0, kill_tree=True)
+                    return
+
                 try:
                     out, _ = proc.communicate(timeout=timeout_s)
                     rc = proc.returncode
@@ -1256,35 +1407,57 @@ class NineCoreEngineManager:
                     status_obj = {"status": "timeout", "error": f"autotuner timed out after {timeout_s}s", "output": (out or "")[-2000:]}
                 finally:
                     with self._state_lock:
-                        self._autotune_proc = None
+                        if self._autotune_proc is proc:
+                            self._autotune_proc = None
             except Exception as exc:
                 status_obj = {"status": "error", "error": str(exc)}
             finally:
-                # ALWAYS restore prior operational state (never leave previously loaded model dead, never start if previously unloaded!)
-                try:
-                    if prev_plan is not None:
-                        rb_proc, rb_log, rb_aff, rb_s = self._spawn_and_wait_ready(prev_plan)
-                        with self._state_lock:
-                            self.proc = rb_proc
-                            self.log_fh = rb_log
-                            self.state = "ready"
-                            self.loaded_at = datetime.datetime.now().isoformat(timespec="seconds")
-                            self.load_duration_s = rb_s
-                            self.kv_cache_invalidated = True
-                            self.active_config = self._build_active_config_dict(prev_plan, rb_proc.pid, rb_aff)
-                            self._active_resolved = dict(prev_plan["resolved"])
-                            self._active_fingerprint = prev_plan["fingerprint"]
-                        restore_info["restored"] = True
-                    else:
-                        with self._state_lock:
-                            self.state = "unloaded"
-                        restore_info["restored"] = True
-                except Exception as rest_exc:
+                with self._state_lock:
+                    skip_restore = self._shutting_down or self._job_gen != gen
+                if skip_restore:
                     restore_info["restored"] = False
-                    restore_info["error"] = str(rest_exc)
-                    with self._state_lock:
-                        self.state = "error"
-                        self.last_error = f"Autotune completed but failed to restore previous engine: {rest_exc}"
+                    restore_info["skipped_reason"] = "shutting_down_or_superseded"
+                else:
+                    # Restore prior operational state ONLY when not shutting down / superseded
+                    try:
+                        if prev_plan is not None:
+                            rb_proc, rb_log, rb_aff, rb_s = self._spawn_and_wait_ready(prev_plan, expected_gen=gen)
+                            stale_restore = False
+                            with self._state_lock:
+                                self._spawning_procs.discard(rb_proc)
+                                if (not self._shutting_down) and self._job_gen == gen:
+                                    self.proc = rb_proc
+                                    self.log_fh = rb_log
+                                    self.state = "ready"
+                                    self.loaded_at = datetime.datetime.now().isoformat(timespec="seconds")
+                                    self.load_duration_s = rb_s
+                                    self.kv_cache_invalidated = True
+                                    self.active_config = self._build_active_config_dict(prev_plan, rb_proc.pid, rb_aff)
+                                    self._active_resolved = dict(prev_plan["resolved"])
+                                    self._active_fingerprint = prev_plan["fingerprint"]
+                                    restore_info["restored"] = True
+                                else:
+                                    stale_restore = True
+                            if stale_restore:
+                                _terminate_proc(rb_proc, wait_s=5.0)
+                                try:
+                                    rb_log.close()
+                                except Exception:
+                                    pass
+                                restore_info["restored"] = False
+                                restore_info["skipped_reason"] = "shutting_down_or_superseded"
+                        else:
+                            with self._state_lock:
+                                if not self._shutting_down:
+                                    self.state = "unloaded"
+                            restore_info["restored"] = True
+                    except Exception as rest_exc:
+                        restore_info["restored"] = False
+                        restore_info["error"] = str(rest_exc)
+                        with self._state_lock:
+                            if not self._shutting_down and self._job_gen == gen:
+                                self.state = "error"
+                                self.last_error = f"Autotune completed but failed to restore previous engine: {rest_exc}"
 
                 status_obj["restore"] = restore_info
                 with self._state_lock:
@@ -1301,23 +1474,40 @@ class NineCoreEngineManager:
         }
 
     def shutdown(self) -> None:
-        self.telemetry.stop()
-        try:
-            self.embed_worker.stop()
-        except Exception:
-            pass
-        with self._state_lock:
-            at_proc = self._autotune_proc
-            self._autotune_proc = None
-        _terminate_proc(at_proc, wait_s=5.0, kill_tree=True)
-        self._stop_current_process_unlocked()
-        with self._state_lock:
-            self.state = "unloaded"
-            self.active_config = {}
-            self._active_resolved = {}
-            self._active_fingerprint = None
-            self._active_job = None
-            self._draining = False
+        self.mark_shutting_down()
+        with self._shutdown_lock:
+            self.telemetry.stop()
+            try:
+                self.embed_worker.shutdown()
+            except Exception:
+                pass
+            # Two-pass reap ensures any subprocess crossing _popen_factory right at shutdown boundary is caught
+            for _ in range(2):
+                with self._state_lock:
+                    at_proc = self._autotune_proc
+                    self._autotune_proc = None
+                    q_proc = self._quality_proc
+                    self._quality_proc = None
+                    spawning = list(self._spawning_procs)
+                    self._spawning_procs.clear()
+                _terminate_proc(at_proc, wait_s=5.0, kill_tree=True)
+                _terminate_proc(q_proc, wait_s=3.0, kill_tree=True)
+                for sp in spawning:
+                    _terminate_proc(sp, wait_s=5.0)
+                self._stop_current_process_unlocked()
+
+            with self._inflight_cv:
+                self.state = "unloaded"
+                self.active_config = {}
+                self._active_resolved = {}
+                self._active_fingerprint = None
+                self.loading_target = {}
+                self._active_job = None
+                self._draining = False
+                self.autotune_running = False
+                self.quality_running = False
+                self._shutdown_complete = True
+                self._inflight_cv.notify_all()
 
     # ---------- Read-Only Queries & Metrics ----------
 
@@ -1402,9 +1592,18 @@ class NineCoreEngineManager:
                 "exact_available": engine_ready,
                 "fallback_estimated": True,
             },
+            "reasoning_controls": {
+                "strength_and_budget_separated": True,
+                "supported_reasoning_efforts": sorted(VALID_REASONING_EFFORTS),
+                "muse_strength_map": dict(MUSE_REASONING_STRENGTH_MAP),
+                "active_reasoning_effort": active_cfg.get("reasoning_effort", "default"),
+                "active_effective_reasoning_budget": active_cfg.get("effective_reasoning_budget", -1),
+            },
         }
 
     def compute_embeddings(self, texts: list[str], *, use_cache: bool = True) -> dict[str, Any]:
+        if self.is_shutting_down:
+            raise RuntimeError("NINE-Core is shutting down")
         if not texts:
             return {
                 "object": "list",
@@ -2036,34 +2235,59 @@ def make_handler(
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc), "type": "internal_error"})
             elif p == "/nine/quality":
+                try:
+                    req = self._read_json_body()
+                except ConfigValidationError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc), "type": "validation_error"})
+                    return
+                if mgr.is_shutting_down:
+                    self._send_json(503, {"error": "NINE-Core is shutting down"})
+                    return
                 if mgr.quality_running:
                     self._send_json(409, {"error": "Quality check already running"})
                     return
                 if mgr.get_status()["state"] != "ready":
                     self._send_json(503, {"error": f"Engine is {mgr.state}; load a model first"})
                     return
-                try:
-                    req = self._read_json_body()
-                except ConfigValidationError as exc:
-                    self._send_json(exc.status_code, {"error": str(exc), "type": "validation_error"})
-                    return
                 quick = bool(req.get("quick", True))
 
                 def _run_q() -> None:
-                    mgr.quality_running = True
+                    with mgr._state_lock:
+                        if mgr._shutting_down or mgr.quality_running:
+                            return
+                        mgr.quality_running = True
+                    q_proc: subprocess.Popen | None = None
                     try:
                         script = ROOT_DIR / "benchmarks" / "verify_quality.py"
                         out_p = BENCH_RESULTS_DIR / "quality_live_latest.json"
                         cmd = [sys.executable, str(script), "--url", f"http://127.0.0.1:{mgr.api_port}", "--output", str(out_p)]
                         if quick:
                             cmd.append("--quick")
-                        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-                        if out_p.exists():
+                        q_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        abort_q = False
+                        with mgr._state_lock:
+                            if mgr._shutting_down:
+                                abort_q = True
+                            else:
+                                mgr._quality_proc = q_proc
+                        if abort_q:
+                            _terminate_proc(q_proc, wait_s=3.0, kill_tree=True)
+                            return
+                        try:
+                            q_proc.wait(timeout=300)
+                        except subprocess.TimeoutExpired:
+                            _terminate_proc(q_proc, wait_s=3.0, kill_tree=True)
+                            raise
+                        if (not mgr.is_shutting_down) and out_p.exists():
                             mgr.quality_last_result = json.loads(out_p.read_text(encoding="utf-8"))
                     except Exception as exc:
-                        mgr.quality_last_result = {"error": str(exc)}
+                        if not mgr.is_shutting_down:
+                            mgr.quality_last_result = {"error": str(exc)}
                     finally:
-                        mgr.quality_running = False
+                        with mgr._state_lock:
+                            if mgr._quality_proc is q_proc:
+                                mgr._quality_proc = None
+                            mgr.quality_running = False
 
                 threading.Thread(target=_run_q, name="nine-quality", daemon=True).start()
                 self._send_json(202, {"status": "started", "quick": quick})
@@ -2175,10 +2399,12 @@ def make_handler(
             elif p == "/nine/shutdown":
                 try:
                     req = self._read_json_body()
+                    kill_engine = _opt_bool_field(req, "kill_engine", True)
                 except ConfigValidationError as exc:
                     self._send_json(exc.status_code, {"error": str(exc), "type": "validation_error"})
                     return
-                kill_engine = _opt_bool_field(req, "kill_engine", True)
+                if kill_engine:
+                    mgr.mark_shutting_down()
                 self._send_json(200, {
                     "status": "shutting_down",
                     "engine_stop_requested": kill_engine,
@@ -2286,6 +2512,36 @@ def make_handler(
                     self._send_json(413, {"error": f"Request body exceeds {MAX_JSON_BODY_BYTES} bytes"})
                     return
                 raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                if p == "/v1/chat/completions" and any(
+                    k in raw
+                    for k in (
+                        b"reasoning_effort",
+                        b"reasoning_budget",
+                        b"thinking_budget_tokens",
+                        b"enable_thinking",
+                    )
+                ):
+                    try:
+                        parsed_body = json.loads(raw.decode("utf-8"))
+                        if not isinstance(parsed_body, dict):
+                            raise ConfigValidationError("Chat completion payload must be a JSON object")
+                        norm_body = normalize_chat_completion_payload(
+                            parsed_body,
+                            is_glimmer=is_glimmer_model_name(mgr.get_active_model_path()),
+                        )
+                        raw = json.dumps(norm_body, ensure_ascii=False).encode("utf-8")
+                    except ConfigValidationError as exc:
+                        self._send_json(
+                            exc.status_code,
+                            {"error": {"message": str(exc), "type": "invalid_request_error", "param": exc.field}},
+                        )
+                        return
+                    except UnicodeDecodeError as exc:
+                        self._send_json(400, {"error": {"message": f"Invalid UTF-8 body: {exc}", "type": "invalid_request_error"}})
+                        return
+                    except json.JSONDecodeError as exc:
+                        self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}})
+                        return
                 self._proxy_to_engine("POST", p, body=raw)
             else:
                 self._send_json(404, {"error": f"Unknown endpoint: {p}"})

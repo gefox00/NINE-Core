@@ -8,8 +8,8 @@ Responsibilities:
     for Japanese — NINE-Agent / NINE-Core pair it with CJK bigram/trigram + SQLite FTS5 RRF).
   - Runs either:
       1. Directly inside Python 3.11 (where `openvino`, `onnxruntime`, `tokenizers` live), OR
-      2. As a lazy persistent JSONL stdio worker (`--worker`) spawned by `nine_server.py`
-         on Python 3.14 via `py -3.11`.
+      2. As a lazy persistent JSONL stdio worker (`--worker`) spawned directly via resolved
+         Python 3.11 `python.exe` (never `py.exe`, bound to a Windows Kill-On-Job-Close Job Object).
   - Priority policy: LLM-first. Uses Intel NPU or CPU ONLY (never allocates GPU.0 / GPU.1 VRAM).
   - Includes bounded LRU embedding cache, max-batch clamping, backpressure semaphore,
     and a real `--benchmark` mode comparing NPU / OpenVINO-CPU / ONNX-CPU.
@@ -21,12 +21,13 @@ import argparse
 import hashlib
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
@@ -66,26 +67,99 @@ def discover_minilm_snapshot(override_dir: str | None = None) -> Path | None:
     return None
 
 
-def discover_py311_command() -> list[str] | None:
-    """Find a Python 3.11 interpreter command capable of running OpenVINO/ORT worker."""
-    env_py = os.environ.get("NINE_AUX_PYTHON")
-    if env_py and Path(env_py).exists():
-        return [env_py]
-    if shutil.which("py"):
-        try:
-            rc = subprocess.run(
-                ["py", "-3.11", "-c", "import openvino, tokenizers"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
-            if rc.returncode == 0:
-                return ["py", "-3.11"]
-        except Exception:
-            pass
-    if sys.version_info[:2] == (3, 11):
-        return [sys.executable]
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_PY311_RESOLVED_CACHE: dict[str, str] = {}
+_PY311_PROBE_CODE = (
+    "import json, sys, openvino, tokenizers; "
+    "assert sys.version_info[:2] == (3, 11); "
+    "print(json.dumps({'executable': sys.executable}))"
+)
+
+
+def _probe_py311_executable(cmd_prefix: list[str]) -> str | None:
+    """Runs a one-shot probe and extracts the direct Python 3.11 `sys.executable` path."""
+    try:
+        rc = subprocess.run(
+            [*cmd_prefix, "-c", _PY311_PROBE_CODE],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if rc.returncode != 0 or not rc.stdout:
+            return None
+        lines = [ln.strip() for ln in rc.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        data = json.loads(lines[-1])
+        exe = data.get("executable") if isinstance(data, dict) else None
+        if isinstance(exe, str) and exe:
+            p = Path(exe)
+            if p.is_file() and p.name.lower() not in ("py.exe", "py"):
+                return os.path.abspath(exe)
+    except Exception:
+        return None
     return None
+
+
+def resolve_py311_executable() -> str | None:
+    """
+    Resolve the direct Python 3.11 `python.exe` binary capable of running OpenVINO/ORT worker.
+    Never returns `py.exe` (`py -3.11`), avoiding intermediate launcher processes on Windows.
+    """
+    env_py = (os.environ.get("NINE_AUX_PYTHON") or "").strip()
+    use_cache = subprocess.run is _ORIG_SUBPROCESS_RUN
+    if use_cache and env_py in _PY311_RESOLVED_CACHE:
+        cached = _PY311_RESOLVED_CACHE[env_py]
+        if Path(cached).is_file() and Path(cached).name.lower() not in ("py.exe", "py"):
+            return cached
+        _PY311_RESOLVED_CACHE.pop(env_py, None)
+
+    resolved: str | None = None
+    if env_py and Path(env_py).is_file():
+        abs_env = os.path.abspath(env_py)
+        if Path(abs_env).name.lower() in ("py.exe", "py"):
+            resolved = _probe_py311_executable([abs_env, "-3.11"])
+        else:
+            resolved = abs_env
+
+    if resolved is None and sys.version_info[:2] == (3, 11):
+        if Path(sys.executable).is_file() and Path(sys.executable).name.lower() not in ("py.exe", "py"):
+            try:
+                import openvino  # noqa: F401
+                import tokenizers  # noqa: F401
+
+                resolved = os.path.abspath(sys.executable)
+            except Exception:
+                pass
+
+    if resolved is None and shutil.which("py"):
+        resolved = _probe_py311_executable(["py", "-3.11"])
+
+    if resolved is None:
+        direct_candidates: list[str] = []
+        for env_root in (os.environ.get("LOCALAPPDATA"), os.environ.get("ProgramFiles")):
+            if env_root:
+                direct_candidates.append(str(Path(env_root) / "Programs" / "Python" / "Python311" / "python.exe"))
+                direct_candidates.append(str(Path(env_root) / "Python311" / "python.exe"))
+        which_311 = shutil.which("python3.11")
+        if which_311:
+            direct_candidates.append(which_311)
+        for cand in direct_candidates:
+            p = Path(cand)
+            if p.is_file() and p.name.lower() not in ("py.exe", "py"):
+                resolved = _probe_py311_executable([os.path.abspath(cand)])
+                if resolved is not None:
+                    break
+
+    if resolved is not None and use_cache:
+        _PY311_RESOLVED_CACHE[env_py] = resolved
+    return resolved
+
+
+def discover_py311_command() -> list[str] | None:
+    """Find a direct 1-element Python 3.11 interpreter command (`[python.exe]`, never `['py', '-3.11']`)."""
+    exe = resolve_py311_executable()
+    return [exe] if exe else None
 
 
 def _l2_normalize(vec: Any) -> Any:
@@ -423,13 +497,393 @@ class LocalEmbeddingEngine:
                 "cache_misses": self._cache_misses,
                 "requests": self._requests,
                 "rss_mib": _rss_mib(),
+                "worker_pid": os.getpid(),
+                "executable": sys.executable,
             }
+
+
+def _win32_bind_kill_on_close_job(proc: Any) -> int | None:
+    """
+    Binds `proc` to an anonymous Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    Guarantees zero orphan worker PIDs both when `reap()` closes the job handle (even behind
+    wrapper launchers) and when the parent host (`nine_server.py`) exits abnormally.
+    """
+    if os.name != "nt":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not isinstance(proc_handle, int) or int(proc_handle) <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        h_job = kernel32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            h_job,
+            JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            kernel32.CloseHandle(h_job)
+            return None
+        if not kernel32.AssignProcessToJobObject(h_job, wintypes.HANDLE(int(proc_handle))):
+            kernel32.CloseHandle(h_job)
+            return None
+        return int(h_job)
+    except Exception:
+        return None
+
+
+def _win32_close_job(job_handle: int | None) -> None:
+    if os.name != "nt" or not job_handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(int(job_handle)))
+    except Exception:
+        pass
+
+
+def _win32_ensure_pid_terminated(pid: int | None, timeout_s: float) -> None:
+    """Ensures a specific real worker PID has exited in the Windows kernel before returning."""
+    if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_TERMINATE = 0x0001
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        WAIT_TIMEOUT = 0x00000102
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        h = kernel32.OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            False,
+            int(pid),
+        )
+        if not h:
+            h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+        if not h:
+            return
+        try:
+            if int(kernel32.WaitForSingleObject(h, 0)) == WAIT_TIMEOUT:
+                kernel32.TerminateProcess(h, 1)
+                wait_ms = max(20, int(min(1.5, max(0.05, timeout_s)) * 1000))
+                kernel32.WaitForSingleObject(h, wait_ms)
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        pass
+
+
+class _EmbedWorkerHandle:
+    """Per-process unbuffered stdio pipes + dedicated stdin writer, stdout reader, and stderr drainer."""
+
+    def __init__(self, proc: subprocess.Popen[Any]) -> None:
+        self.proc = proc
+        self.worker_pid: int | None = getattr(proc, "pid", None)
+        self._job_handle: int | None = _win32_bind_kill_on_close_job(proc)
+        self._stdin_q: queue.Queue[tuple[bytes, threading.Event, list[BaseException | None]] | None] = queue.Queue()
+        self._stdout_q: queue.Queue[str | BaseException | None] = queue.Queue()
+        self._stderr_tail: deque[str] = deque(maxlen=64)
+        self._err_lock = threading.Lock()
+        self._reap_lock = threading.Lock()
+        self._abort_io = threading.Event()
+        self._reaped = False
+
+        self._stdin_thread = threading.Thread(
+            target=self._write_stdin_loop,
+            name=f"nine-embed-stdin-{proc.pid}",
+            daemon=True,
+        )
+        self._stdout_thread = threading.Thread(
+            target=self._read_stdout_loop,
+            name=f"nine-embed-stdout-{proc.pid}",
+            daemon=True,
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr_loop,
+            name=f"nine-embed-stderr-{proc.pid}",
+            daemon=True,
+        )
+        self._stdin_thread.start()
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _write_stdin_loop(self) -> None:
+        pipe = self.proc.stdin
+        while True:
+            item = self._stdin_q.get()
+            if item is None:
+                return
+            payload, done_evt, err_box = item
+            try:
+                if pipe is None:
+                    raise BrokenPipeError("Embed worker stdin pipe is unavailable")
+                if self._abort_io.is_set():
+                    raise BrokenPipeError("Embed worker stdin aborted")
+                # Support both binary pipe (bufsize=0) and any text-mode mock pipe
+                if isinstance(getattr(pipe, "mode", ""), str) and "b" not in getattr(pipe, "mode", "wb"):
+                    pipe.write(payload.decode("utf-8"))
+                    pipe.flush()
+                else:
+                    mv = memoryview(payload)
+                    offset = 0
+                    total = len(mv)
+                    while offset < total:
+                        if self._abort_io.is_set():
+                            raise BrokenPipeError("Embed worker stdin aborted during write")
+                        written = pipe.write(mv[offset : offset + 32768])
+                        if written is None or written <= 0:
+                            raise BrokenPipeError("Embed worker stdin write returned 0 bytes")
+                        offset += written
+                    try:
+                        pipe.flush()
+                    except Exception:
+                        pass
+            except BaseException as exc:
+                err_box[0] = exc
+            finally:
+                done_evt.set()
+
+    def _read_stdout_loop(self) -> None:
+        pipe = self.proc.stdout
+        if pipe is None:
+            self._stdout_q.put(None)
+            return
+        try:
+            while True:
+                raw_line = pipe.readline()
+                if not raw_line:
+                    self._stdout_q.put(None)
+                    return
+                line = (
+                    raw_line.decode("utf-8", errors="replace")
+                    if isinstance(raw_line, (bytes, bytearray))
+                    else str(raw_line)
+                )
+                self._stdout_q.put(line)
+        except BaseException as exc:
+            self._stdout_q.put(exc)
+
+    def _drain_stderr_loop(self) -> None:
+        pipe = self.proc.stderr
+        if pipe is None:
+            return
+        try:
+            read_fn = getattr(pipe, "read1", None) or pipe.read
+            while True:
+                raw_chunk = read_fn(4096)
+                if not raw_chunk:
+                    return
+                text = (
+                    raw_chunk.decode("utf-8", errors="replace")
+                    if isinstance(raw_chunk, (bytes, bytearray))
+                    else str(raw_chunk)
+                )
+                for ln in text.splitlines():
+                    trimmed = ln.strip()[:400]
+                    if trimmed:
+                        with self._err_lock:
+                            self._stderr_tail.append(trimmed)
+        except BaseException:
+            return
+
+    def stderr_summary(self) -> str:
+        with self._err_lock:
+            lines = list(self._stderr_tail)[-8:]
+        return " | ".join(lines)
+
+    def write_line(self, payload: bytes, timeout_s: float) -> None:
+        if self._abort_io.is_set() or self.proc.poll() is not None:
+            rc = self.proc.poll()
+            raise RuntimeError(f"Embed worker is not accepting stdin (code={rc})")
+        done_evt = threading.Event()
+        err_box: list[BaseException | None] = [None]
+        self._stdin_q.put((payload, done_evt, err_box))
+        if not done_evt.wait(timeout=max(0.01, timeout_s)):
+            self._abort_io.set()
+            raise TimeoutError(
+                f"Embed worker stdin write timed out after {timeout_s:.2f}s (pipe saturated / worker unresponsive)"
+            )
+        if err_box[0] is not None:
+            raise RuntimeError(f"Embed worker stdin write error: {err_box[0]}") from err_box[0]
+
+    def readline(self, timeout_s: float) -> str:
+        try:
+            item = self._stdout_q.get(timeout=max(0.01, timeout_s))
+        except queue.Empty as exc:
+            raise TimeoutError(f"Embed worker timed out after {timeout_s:.2f}s") from exc
+        if item is None:
+            rc = self.proc.poll()
+            err = self.stderr_summary()
+            suffix = f": {err}" if err else ""
+            raise RuntimeError(f"Embed worker exited unexpectedly (code={rc}){suffix}")
+        if isinstance(item, BaseException):
+            raise RuntimeError(f"Embed worker stdout error: {item}") from item
+        return item
+
+    def reap(self, *, try_graceful: bool = False, timeout_s: float = 3.0) -> None:
+        with self._reap_lock:
+            if self._reaped:
+                return
+            deadline = time.monotonic() + max(0.2, timeout_s)
+            proc = self.proc
+
+            # Only attempt graceful RPC if idle and stdin is not already wedged; strictly bounded by <=0.25s!
+            if try_graceful and (not self._abort_io.is_set()) and proc.poll() is None and self._stdin_q.empty():
+                try:
+                    write_budget = min(0.25, max(0.05, (deadline - time.monotonic()) * 0.25))
+                    self.write_line(b'{"op":"shutdown"}\n', timeout_s=write_budget)
+                    grace_wait = min(0.35, max(0.05, (deadline - time.monotonic()) * 0.25))
+                    proc.wait(timeout=grace_wait)
+                except Exception:
+                    pass
+
+            self._abort_io.set()
+            try:
+                self._stdin_q.put_nowait(None)
+            except Exception:
+                pass
+
+            # CRITICAL (FIX-01B / FIX-01C): Terminate the entire worker job/process tree BEFORE closing pipes!
+            # Closing `self._job_handle` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) atomically terminates `proc`
+            # and any child/grandchild worker PIDs in kernel mode so inherited pipe handles release in <1ms.
+            job_h = self._job_handle
+            self._job_handle = None
+            if job_h is not None:
+                _win32_close_job(job_h)
+
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                term_wait = min(0.35, max(0.05, (deadline - time.monotonic()) * 0.35))
+                try:
+                    proc.wait(timeout=term_wait)
+                except Exception:
+                    pass
+
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                if os.name == "nt" and proc.poll() is None:
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=min(1.0, max(0.2, deadline - time.monotonic())),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=max(0.15, deadline - time.monotonic()))
+                except Exception:
+                    pass
+
+            if os.name == "nt" and isinstance(self.worker_pid, int) and self.worker_pid > 0:
+                _win32_ensure_pid_terminated(self.worker_pid, max(0.1, deadline - time.monotonic()))
+
+            self._stdin_thread.join(timeout=0.15)
+            self._stdout_thread.join(timeout=0.15)
+            self._stderr_thread.join(timeout=0.15)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+            self._reaped = True
 
 
 class EmbedWorkerClient:
     """
-    Pure-stdlib client managing a lazy persistent `py -3.11 embed_service.py --worker` process.
+    Pure-stdlib client managing a lazy persistent Python 3.11 `embed_service.py --worker` process
+    invoked directly via resolved `python.exe` (bypassing `py.exe`).
     Safe to import and use from Python 3.14 `nine_server.py` with zero extra dependencies.
+
+    Guarantees (FIX-01 / FIX-01B / FIX-01C):
+      - Direct Python 3.11 `python.exe` resolution (`popen_pid == worker_pid`, no `py.exe` launcher)
+      - Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` binding so neither timeouts nor abnormal parent crashes orphan worker PIDs
+      - Bounded startup timeout, non-blocking `stdin` pipe saturation timeout, and per-RPC timeout
+      - Continuous background `stderr` draining so large OpenVINO/ORT warnings never deadlock
+      - Deterministic hung-process termination & reaping (`_proc = None`) so subsequent calls recover
+      - Finite-time `stop()` / `shutdown()` completion even when an RPC or 1 MiB `stdin` write is wedged
     """
 
     def __init__(
@@ -437,18 +891,57 @@ class EmbedWorkerClient:
         preferred_backend: str = "auto",
         max_pending: int = 4,
         request_timeout_s: float = 30.0,
+        *,
+        startup_timeout_s: float | None = None,
+        shutdown_timeout_s: float = 3.0,
     ) -> None:
         self.preferred_backend = preferred_backend
-        self.request_timeout_s = request_timeout_s
+        self.request_timeout_s = max(0.05, float(request_timeout_s))
+        self.startup_timeout_s = max(
+            0.05,
+            float(self.request_timeout_s if startup_timeout_s is None else startup_timeout_s),
+        )
+        self.shutdown_timeout_s = max(0.2, float(shutdown_timeout_s))
         self._sem = threading.BoundedSemaphore(max(1, max_pending))
+        self._state_lock = threading.Lock()
         self._io_lock = threading.Lock()
+        self._handle: _EmbedWorkerHandle | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._closed: bool = False
+        self._stopping_gen: int = 0
+        self._req_seq: int = 0
         self._last_info: dict[str, Any] = {}
         self._last_error: str | None = None
 
-    def _ensure_started(self) -> subprocess.Popen[str]:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
+    def _detach_handle(self, expected: _EmbedWorkerHandle | None = None) -> _EmbedWorkerHandle | None:
+        with self._state_lock:
+            cur = self._handle
+            if cur is None:
+                self._proc = None
+                return None
+            if expected is not None and cur is not expected:
+                return expected
+            self._handle = None
+            self._proc = None
+            return cur
+
+    def _ensure_started(self) -> _EmbedWorkerHandle:
+        dead_handle: _EmbedWorkerHandle | None = None
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("Embed worker is shut down")
+            cur = self._handle
+            if cur is not None and cur.proc.poll() is None:
+                return cur
+            if cur is not None:
+                dead_handle = cur
+                self._handle = None
+                self._proc = None
+            gen = self._stopping_gen
+
+        if dead_handle is not None:
+            dead_handle.reap(try_graceful=False, timeout_s=0.5)
+
         py_cmd = discover_py311_command()
         if not py_cmd:
             raise RuntimeError("Python 3.11 with openvino & tokenizers not found")
@@ -459,63 +952,131 @@ class EmbedWorkerClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            bufsize=1,
+            text=False,
+            bufsize=0,
         )
-        # First line from worker is readiness banner
-        banner_line = proc.stdout.readline() if proc.stdout else ""
-        if not banner_line:
-            err = proc.stderr.read() if proc.stderr else ""
-            proc.terminate()
-            raise RuntimeError(f"Embed worker failed to start: {err.strip()}")
-        banner = json.loads(banner_line)
-        if not banner.get("ok"):
-            proc.terminate()
-            raise RuntimeError(f"Embed worker init error: {banner.get('error')}")
-        self._last_info = banner.get("info", {})
-        self._last_error = None
-        self._proc = proc
-        return proc
+        handle = _EmbedWorkerHandle(proc)
+
+        # Publish immediately under _state_lock so concurrent stop()/shutdown() can kill in-progress startup
+        aborted = False
+        with self._state_lock:
+            if self._closed or self._stopping_gen != gen:
+                aborted = True
+            else:
+                self._handle = handle
+                self._proc = proc
+        if aborted:
+            handle.reap(try_graceful=False, timeout_s=self.shutdown_timeout_s)
+            raise RuntimeError("Embed worker stopped during startup")
+
+        try:
+            banner_line = handle.readline(self.startup_timeout_s)
+            banner = json.loads(banner_line)
+            if not isinstance(banner, dict) or not banner.get("ok"):
+                err_msg = banner.get("error") if isinstance(banner, dict) else "invalid startup banner"
+                raise RuntimeError(f"Embed worker init error: {err_msg}")
+            info_obj = banner.get("info")
+            if isinstance(info_obj, dict):
+                raw_wpid = info_obj.get("worker_pid")
+                if isinstance(raw_wpid, int) and raw_wpid > 0:
+                    handle.worker_pid = raw_wpid
+        except BaseException as exc:
+            self._detach_handle(handle)
+            handle.reap(try_graceful=False, timeout_s=self.shutdown_timeout_s)
+            self._last_error = str(exc)
+            if isinstance(exc, (TimeoutError, RuntimeError)):
+                raise
+            raise RuntimeError(f"Embed worker failed to start: {exc}") from exc
+
+        with self._state_lock:
+            if self._closed or self._stopping_gen != gen or self._handle is not handle:
+                aborted = True
+            else:
+                self._last_info = banner.get("info", {})
+                self._last_error = None
+        if aborted:
+            self._detach_handle(handle)
+            handle.reap(try_graceful=False, timeout_s=self.shutdown_timeout_s)
+            raise RuntimeError("Embed worker stopped during startup")
+        return handle
 
     def embed(self, texts: list[str], *, use_cache: bool = True) -> dict[str, Any]:
-        if not self._sem.acquire(blocking=True, timeout=2.0):
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("Embed worker is shut down")
+
+        sem_wait = min(2.0, self.request_timeout_s)
+        if not self._sem.acquire(blocking=True, timeout=sem_wait):
             raise RuntimeError("Embedding queue saturated (backpressure limit reached)")
         try:
-            with self._io_lock:
-                proc = self._ensure_started()
-                assert proc.stdin is not None and proc.stdout is not None
-                req = json.dumps({"op": "embed", "texts": texts, "use_cache": use_cache}, ensure_ascii=False)
-                proc.stdin.write(req + "\n")
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-                if not line:
-                    self._proc = None
-                    raise RuntimeError("Embed worker exited unexpectedly")
-                resp = json.loads(line)
+            if not self._io_lock.acquire(blocking=True, timeout=self.request_timeout_s):
+                err = TimeoutError(f"Timed out waiting for embed worker lock after {self.request_timeout_s:.2f}s")
+                self._last_error = str(err)
+                raise err
+            handle: _EmbedWorkerHandle | None = None
+            reap_needed = False
+            try:
+                rpc_deadline = time.monotonic() + self.request_timeout_s
+                handle = self._ensure_started()
+                self._req_seq += 1
+                req_id = self._req_seq
+                req_bytes = (
+                    json.dumps(
+                        {"id": req_id, "op": "embed", "texts": texts, "use_cache": use_cache},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                try:
+                    rem_write = max(0.01, rpc_deadline - time.monotonic())
+                    handle.write_line(req_bytes, timeout_s=rem_write)
+                    rem_read = max(0.01, rpc_deadline - time.monotonic())
+                    line = handle.readline(rem_read)
+                    resp = json.loads(line)
+                except BaseException:
+                    reap_needed = True
+                    raise
+
+                if not isinstance(resp, dict):
+                    reap_needed = True
+                    raise RuntimeError("Invalid non-object JSON response from embed worker")
+                if "id" in resp and resp["id"] != req_id:
+                    reap_needed = True
+                    raise RuntimeError(f"Embed worker RPC id mismatch ({resp.get('id')} != {req_id})")
                 if not resp.get("ok"):
                     raise RuntimeError(str(resp.get("error", "embed error")))
                 return resp["result"]
-        except Exception as exc:
-            self._last_error = str(exc)
-            raise
+            except Exception as exc:
+                self._last_error = str(exc)
+                if reap_needed and handle is not None:
+                    self._detach_handle(handle)
+                    handle.reap(try_graceful=False, timeout_s=self.shutdown_timeout_s)
+                raise
+            finally:
+                self._io_lock.release()
         finally:
             self._sem.release()
 
     def status(self, *, probe_start: bool = False) -> dict[str, Any]:
         snap = discover_minilm_snapshot()
         py_ok = discover_py311_command() is not None
-        running = self._proc is not None and self._proc.poll() is None
-        if probe_start and not running and snap is not None and py_ok:
-            try:
-                with self._io_lock:
-                    self._ensure_started()
-                running = True
-            except Exception as exc:
-                self._last_error = str(exc)
+        with self._state_lock:
+            closed = self._closed
+            cur = self._handle
+        running = (not closed) and cur is not None and cur.proc.poll() is None
+        if probe_start and (not closed) and (not running) and snap is not None and py_ok:
+            if self._io_lock.acquire(blocking=True, timeout=self.startup_timeout_s):
+                try:
+                    h = self._ensure_started()
+                    running = h.proc.poll() is None
+                except Exception as exc:
+                    self._last_error = str(exc)
+                finally:
+                    self._io_lock.release()
         return {
-            "available": snap is not None and py_ok,
+            "available": (not closed) and snap is not None and py_ok,
             "running": running,
+            "shut_down": closed,
             "model_found": snap is not None,
             "model": "sentence-transformers/all-MiniLM-L6-v2" if snap else None,
             "dim": 384 if snap else None,
@@ -526,31 +1087,33 @@ class EmbedWorkerClient:
             "info": dict(self._last_info) if self._last_info else None,
         }
 
-    def stop(self) -> None:
-        with self._io_lock:
-            proc = self._proc
+    def stop(self, *, permanent: bool = False, timeout_s: float | None = None) -> None:
+        eff_timeout = self.shutdown_timeout_s if timeout_s is None else max(0.2, float(timeout_s))
+        deadline = time.monotonic() + eff_timeout
+        with self._state_lock:
+            if permanent:
+                self._closed = True
+            self._stopping_gen += 1
+            handle = self._handle
+            self._handle = None
             self._proc = None
-        if proc is None:
-            return
+
+        got_io = self._io_lock.acquire(blocking=True, timeout=0.05)
         try:
-            if proc.stdin and proc.poll() is None:
-                proc.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
-                proc.stdin.flush()
-                proc.wait(timeout=3.0)
-        except Exception:
-            pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except Exception:
-                proc.kill()
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except Exception:
-                    pass
+            if handle is not None:
+                rem = max(0.2, deadline - time.monotonic())
+                handle.reap(try_graceful=got_io, timeout_s=rem)
+        finally:
+            if got_io:
+                self._io_lock.release()
+            else:
+                rem_join = max(0.05, min(0.5, deadline - time.monotonic()))
+                if self._io_lock.acquire(blocking=True, timeout=rem_join):
+                    self._io_lock.release()
+
+    def shutdown(self, *, timeout_s: float | None = None) -> None:
+        """Permanently shuts down the worker client, preventing post-shutdown respawns."""
+        self.stop(permanent=True, timeout_s=timeout_s)
 
 
 def _run_worker(preferred_backend: str, max_seq_len: int) -> int:
@@ -569,13 +1132,20 @@ def _run_worker(preferred_backend: str, max_seq_len: int) -> int:
             continue
         try:
             msg = json.loads(line)
+            req_id = msg.get("id") if isinstance(msg, dict) else None
             op = msg.get("op")
             if op == "shutdown":
-                sys.stdout.write(json.dumps({"ok": True}) + "\n")
+                out: dict[str, Any] = {"ok": True}
+                if req_id is not None:
+                    out["id"] = req_id
+                sys.stdout.write(json.dumps(out) + "\n")
                 sys.stdout.flush()
                 return 0
             if op == "info":
-                sys.stdout.write(json.dumps({"ok": True, "info": eng.info()}, ensure_ascii=False) + "\n")
+                out = {"ok": True, "info": eng.info()}
+                if req_id is not None:
+                    out["id"] = req_id
+                sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
                 continue
             if op == "embed":
@@ -583,12 +1153,18 @@ def _run_worker(preferred_backend: str, max_seq_len: int) -> int:
                 if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
                     raise ValueError("texts must be a list of strings")
                 res = eng.embed(texts, use_cache=bool(msg.get("use_cache", True)))
-                sys.stdout.write(json.dumps({"ok": True, "result": res}, ensure_ascii=False) + "\n")
+                out = {"ok": True, "result": res}
+                if req_id is not None:
+                    out["id"] = req_id
+                sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
                 continue
             raise ValueError(f"Unknown op: {op}")
         except Exception as exc:
-            sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False) + "\n")
+            err_out: dict[str, Any] = {"ok": False, "error": str(exc)}
+            if "req_id" in locals() and req_id is not None:
+                err_out["id"] = req_id
+            sys.stdout.write(json.dumps(err_out, ensure_ascii=False) + "\n")
             sys.stdout.flush()
     return 0
 
